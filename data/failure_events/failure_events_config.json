@@ -1,0 +1,7 @@
+{
+    "failure_events": [
+      { "time_step": 5,  "agents": ["Generator_G1"],         "layer": "power" },
+      { "time_step": 8,  "agents": ["WaterPump_P4"],         "layer": "water" },
+      { "time_step": 10, "agents": ["RoadEdge_R12"],         "layer": "transport" }
+    ]
+  }

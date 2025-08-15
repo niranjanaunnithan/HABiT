@@ -1,0 +1,6 @@
+{
+    "failure_events": [
+      { "time_step": 1,  "agents": [],         "layer": "power" }
+
+    ]
+  }
