@@ -1,0 +1,11 @@
+{
+  "failure_events": [
+    {
+      "time_step": 0,
+      "type": "capacity_reduction",
+      "agents": ["Generator1"],
+      "reduced_capacity": 250,
+      "description": "Generator1 capacity constrained to 250kW (below total system demand of 600kW) from t=0"
+    }
+  ]
+}

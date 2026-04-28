@@ -1,0 +1,14 @@
+# HABiT — Hetero-functional Agent-Based Infrastructure Toolkit
+# Python 3.11.4
+#
+# Install with:
+#   pip install -r requirements.txt
+#
+# pin everything — mesa 3.0 has breaking changes vs 2.x, dont upgrade
+
+mesa==3.0.0a5
+networkx==3.4.2
+numpy==1.26.0
+pandas==2.1.1
+matplotlib==3.8.0
+solara==1.37.1

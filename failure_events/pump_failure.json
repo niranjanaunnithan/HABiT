@@ -1,0 +1,10 @@
+{
+  "failure_events": [
+    {
+      "time_step": 3,
+      "type": "failure",
+      "agents": ["Pump1", "Pump2", "Pump3"],
+      "description": "Simultaneous failure of all three pumps at t=3"
+    }
+  ]
+}

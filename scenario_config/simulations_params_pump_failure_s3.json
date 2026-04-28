@@ -1,0 +1,39 @@
+{
+  "general": {
+    "max_time": 60,
+    "hard_limit": 200,
+    "seed": 40,
+    "noise": 0.0,
+    "stochastic_demand": false,
+    "N_RUNS": 100,
+    "stochastic_supply": false,
+    "generator_noise": 0.0,
+    "SCENARIO": "Pump_Failure_S3"
+  },
+  "power": {
+    "ALPHA": 0.6,
+    "BETA": 0.4,
+    "PRIORITY_RULE": "weighted"
+  },
+  "water": {
+    "ALLOCATION_METHOD": "proportional",
+    "PRIORITY_RULE_WATER": "weighted",
+    "ALPHA_WATER": 0.7,
+    "BETA_WATER": 0.3
+  },
+  "vehicles": {
+    "global_vehicle_count": 1200
+  },
+  "repair": {
+    "REPAIR_LAMBDA": 0.1,
+    "repair_crew_count": 2,
+    "ALPHA_SCORE": 0.6,
+    "BETA_SCORE": 0.4,
+    "policy": "S3"
+  },
+  "paths": {
+    "network_graphml": "data/semantic_network.graphml",
+    "failure_scenarios": "failure_events/ump_failure.json",
+    "results_root": "results"
+  }
+}

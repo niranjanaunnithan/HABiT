@@ -1,159 +1,303 @@
+"""Trace_New_MESA_HFG – multi-infrastructure network simulation.
+
+All tunable parameters are loaded from a single JSON config file
+supplied via load_config() or --config on the CLI.  Import the
+module-level constants instead of hard-coding values:
+
+    from habit import ALLOCATION_METHOD, PRIORITY_RULE, ALPHA, BETA, ...
+
+In run_single() you can still override individual knobs by passing
+keyword arguments; the constants below are just defaults.
+
+NOTE: if you're reading this and the model is broken, check the graphml first.
+spent 3 days on a bug that was just a missing node attribute lol
+"""
+
 from __future__ import annotations
-import networkx as nx
-from mesa import Model, Agent
-from mesa.time import StagedActivation,BaseScheduler
-from mesa.datacollection import DataCollector
-import random
-from collections import deque
-import solara
-from matplotlib.figure import Figure
-from mesa.space import NetworkGrid
-from mesa.visualization import SolaraViz, make_space_matplotlib, make_plot_measure
-import json
-import numpy as np
-import math
-import io
-import sys
-import pandas as pd
-from IPython.core.magic import register_line_magic
-import gc
-import matplotlib.pyplot as plt
-from math import ceil
+
+# standard library
 import contextlib
-import warnings
-warnings.filterwarnings("ignore", category=DeprecationWarning, module="mesa.time")
-import contextlib, json, pathlib, sys
-from copy import deepcopy
+import difflib
+import gc
 import inspect
-
-
+import io
+import json
+import logging
+import math
+import pathlib
+import pprint
+import random
+import sys
+import warnings
+from collections import deque
+from copy import deepcopy
+from functools import singledispatchmethod
+from math import ceil
 from pathlib import Path
 from typing import Any, Dict
 
+# third-party
+import networkx as nx
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 
-# -----------------------------------------------------------------------------
-# config_loader.py  –  centralised parameter loader for Trace_New_MESA_HFG
-# -----------------------------------------------------------------------------
-"""Load *all* tunable simulation parameters from a single JSON file and expose
-   them as module‑level constants so the rest of the codebase can just
-   `from config_loader import <NAME>` instead of touching the JSON directly.
+# MESA
+import solara
+from mesa import Agent, Model
+from mesa.datacollection import DataCollector
+from mesa.space import NetworkGrid
+from mesa.time import BaseScheduler, StagedActivation
+from mesa.visualization import SolaraViz, make_plot_measure, make_space_matplotlib
 
-   1.  Put your validated JSON next to the project root (default path below).
-   2.  **Delete** any hard‑coded defaults in the notebook/script – import the
-       constant from here instead (search‑and‑replace is your friend):
+# optional Jupyter magic (only available in IPython environments)
+try:
+    from IPython.core.magic import register_line_magic
+except ImportError:
+    pass
 
-         ALLOCATION_METHOD → from config_loader import ALLOCATION_METHOD
-         PRIORITY_RULE     → from config_loader import PRIORITY_RULE
-         ALPHA / BETA      → … etc.
-
-   3.  In *run_single()* or wherever you spin up NetworkModel, you can still
-       override individual knobs on the fly by passing keyword arguments – the
-       constants defined here are just *defaults*.
-
-   This file is pure Python and has zero runtime dependencies other than the
-   standard library.
-"""
+warnings.filterwarnings("ignore", category=DeprecationWarning, module="mesa.time")
 
 
-# -----------------------------------------------------------------------------
-#locate & load the JSON ---------------------------------------------------
-# -----------------------------------------------------------------------------
-CONFIG_PATH = Path("data/simulations_params_gen_load_shed.json")  # change if you keep it elsewhere
 
-if not CONFIG_PATH.exists():
-    raise FileNotFoundError(
-        f"Cannot find {CONFIG_PATH!s}. Make sure your JSON sits next to the code "
-        "or update CONFIG_PATH in config_loader.py."
-    )
+# =============================================================================
+# CONFIG LOADER – load all tunable parameters from a single JSON file
+# =============================================================================
 
-with CONFIG_PATH.open() as fh:
-    _CFG: Dict[str, Any] = json.load(fh)
+# Module-level cache; populated by load_config().
+_CFG: Dict[str, Any] = {}
 
-# -----------------------------------------------------------------------------
-# convenience helpers ------------------------------------------------------
-# -----------------------------------------------------------------------------
+# module-level constants set by load_config() — rest of module uses these
+# keeping them here so we dont have to pass cfg around everywhere (learned this the hard way)
+# defaults below are just placeholders, dont actually run with these
+MAX_TIME: int            = 0
+HARD_LIMIT: int          = 0
+SEED: int                = 0
+NOISE: float             = 0.0
+STOCHASTIC_DEMAND: bool  = False
+GENERATOR_NOISE: float   = 0.0
+STOCHASTIC_SUPPLY: bool  = False
+SCENARIO: str            = ""
+N_RUNS: int              = 1
+PRIORITY_RULE: str       = "weighted"
+ALPHA: float             = 0.6
+BETA: float              = 0.4
+ALLOCATION_METHOD: str   = "proportional"
+PRIORITY_RULE_WATER: str = "weighted"
+ALPHA_WATER: float       = 0.6
+BETA_WATER: float        = 0.4
+GLOBAL_VEHICLE_COUNT: int = 0
+REPAIR_LAMBDA: float     = 0.1
+REPAIR_POLICY: str       = "S1"
+REPAIR_CREW_COUNT: int   = 1
+ALPHA_SCORE: float       = 0.6
+BETA_SCORE: float        = 0.4
+NETWORK_GRAPHML: Path    = Path("network.graphml")
+FAILURE_SCENARIOS: Path  = Path("failure_events.json")
+RESULTS_ROOT: Path       = Path("results")
+ALL_PARAMETERS: Dict[str, Any] = {}
 
-def _require(section: str, key: str):
-    try:
-        return _CFG[section][key]
-    except KeyError as exc:  # pragma: no cover – fail *loudly* on typos
-        raise KeyError(f"Missing {_CFG=} entry for “{section}.{key}”") from exc
 
-# -----------------------------------------------------------------------------
-# flatten into module‑level constants (backwards compatibility) ------------
-# -----------------------------------------------------------------------------
-# ── general ───────────────────────────────────────────────────────────────────
-MAX_TIME: int               = _require("general", "max_time")
-HARD_LIMIT: int             = _require("general", "hard_limit")
-SEED: int                   = _require("general", "seed")
-NOISE: float                = _require("general", "noise")
-STOCHASTIC_DEMAND: bool     = _require("general", "stochastic_demand")
-SCENARIO: str               = _require("general", "SCENARIO")
-N_RUNS: int                 = _require("general", "N_RUNS")
+#----
+# Validation schema: (section, key, expected_type, validator_fn | None)
+#----
+_SCHEMA: list = [
+    ("general",  "max_time",            int,   lambda v: v > 0),
+    ("general",  "hard_limit",          int,   lambda v: v > 0),
+    ("general",  "seed",                int,   None),
+    ("general",  "noise",               float, lambda v: 0.0 <= v <= 1.0),
+    ("general",  "stochastic_demand",   bool,  None),
+    ("general",  "stochastic_supply",   bool,  None),
+    ("general",  "generator_noise",     float, lambda v: 0.0 <= v <= 1.0),
+    ("general",  "SCENARIO",            str,   lambda v: len(v) > 0),
+    ("general",  "N_RUNS",              int,   lambda v: v >= 1),
+    ("power",    "PRIORITY_RULE",       str,   lambda v: v.lower() in {"svs", "criticality", "weighted"}),
+    ("power",    "ALPHA",               float, lambda v: 0.0 <= v <= 1.0),
+    ("power",    "BETA",                float, lambda v: 0.0 <= v <= 1.0),
+    ("water",    "ALLOCATION_METHOD",   str,   lambda v: v.lower() in {"proportional", "greedy", "priority"}),
+    ("water",    "PRIORITY_RULE_WATER", str,   lambda v: v.lower() in {"svs", "criticality", "weighted"}),
+    ("water",    "ALPHA_WATER",         float, lambda v: 0.0 <= v <= 1.0),
+    ("water",    "BETA_WATER",          float, lambda v: 0.0 <= v <= 1.0),
+    ("vehicles", "global_vehicle_count",int,   lambda v: v >= 0),
+    ("repair",   "REPAIR_LAMBDA",       float, lambda v: v > 0),
+    ("repair",   "policy",              str,   lambda v: v in {"S1", "S2", "S3"}),
+    ("repair",   "repair_crew_count",   int,   lambda v: v >= 1),
+    ("repair",   "ALPHA_SCORE",         float, lambda v: 0.0 <= v <= 1.0),
+    ("repair",   "BETA_SCORE",          float, lambda v: 0.0 <= v <= 1.0),
+    ("paths",    "network_graphml",     str,   None),
+    ("paths",    "failure_scenarios",   str,   None),
+    ("paths",    "results_root",         str,   None),
+]
 
-# ── power layer ──────────────────────────────────────────────────────────────
-PRIORITY_RULE: str          = _require("power", "PRIORITY_RULE").lower()
-ALPHA: float                = _require("power", "ALPHA")
-BETA: float                 = _require("power", "BETA")
 
-# ── water layer ──────────────────────────────────────────────────────────────
-ALLOCATION_METHOD: str      = _require("water", "ALLOCATION_METHOD").lower()
-PRIORITY_RULE_WATER: str    = _require("water", "PRIORITY_RULE_WATER").lower()
-ALPHA_WATER: float          = _require("water", "ALPHA_WATER")
-BETA_WATER: float           = _require("water", "BETA_WATER")
+def _validate_config(cfg: Dict[str, Any]) -> list:
+    """Validate every required field in *cfg* against ``_SCHEMA``.
 
-# ── vehicles ─────────────────────────────────────────────────────────────────
-GLOBAL_VEHICLE_COUNT: int   = _require("vehicles", "global_vehicle_count")
+    Returns a list of human-readable error strings; empty list = all good.
+    """
+    errors = []
+    for section, key, expected_type, validator in _SCHEMA:
+        if section not in cfg:
+            errors.append(f"Missing section '{section}'")
+            continue
+        if key not in cfg[section]:
+            errors.append(f"Missing key '{section}.{key}'")
+            continue
 
-# ── repair subsystem ─────────────────────────────────────────────────────────
-REPAIR_LAMBDA: float        = _require("repair", "REPAIR_LAMBDA")
-REPAIR_POLICY: str          = _require("repair", "policy")
-REPAIR_CREW_COUNT: int      = _require("repair", "repair_crew_count")
-ALPHA_SCORE: float          = _require("repair", "ALPHA_SCORE")
-BETA_SCORE: float           = _require("repair", "BETA_SCORE")
+        value = cfg[section][key]
 
-# ── misc paths ───────────────────────────────────────────────────────────────
-NETWORK_GRAPHML: Path       = Path(_require("paths", "network_graphml"))
-FAILURE_SCENARIOS: Path     = Path(_require("paths", "failure_scenarios"))
-LOG_DIR: Path              = Path(_require("paths", "log_dir"))
-OUTDIR: Path              = Path(_require("paths", "OUTDIR"))
+        # JSON has no int/float distinction — coerce unambiguous floats.
+        if expected_type is int and isinstance(value, float) and value == int(value):
+            value = int(value)
+        if not isinstance(value, expected_type):
+            errors.append(
+                f"'{section}.{key}' must be {expected_type.__name__}, "
+                f"got {type(value).__name__} ({value!r})"
+            )
+            continue
 
-# Ensure directories exist ahead of time ------------------------------------------------
-LOG_DIR.mkdir(parents=True, exist_ok=True)
-OUTDIR.mkdir(parents=True, exist_ok=True)
+        if validator is not None:
+            try:
+                ok = validator(value)
+            except Exception:
+                ok = False
+            if not ok:
+                errors.append(f"'{section}.{key}' has invalid value {value!r}")
 
-# -----------------------------------------------------------------------------
-# helper to inject overrides into NetworkModel (optional) ------------------
-# -----------------------------------------------------------------------------
+    # Existence checks for input file paths.
+    for path_key in ("network_graphml", "failure_scenarios"):
+        if "paths" in cfg and path_key in cfg["paths"]:
+            p = Path(cfg["paths"][path_key])
+            if not p.exists():
+                errors.append(f"paths.{path_key} does not exist: {p}")
+
+    return errors
+
+
+def load_config(
+    config_path: str | Path,
+    overrides: Dict[str, Any] | None = None,
+    strict: bool = True,
+) -> Dict[str, Any]:
+    """Load (or reload) all simulation parameters from *config_path*.
+
+    Parameters
+    ----
+    config_path : str | Path
+        Path to the JSON config file.  Must be supplied explicitly—
+        no hardcoded default.
+    overrides : dict | None
+        Flat dict of ``"section.key": value`` pairs that shadow JSON values.
+        Example: ``{"general.N_RUNS": 5, "repair.policy": "S2"}``
+    strict : bool
+        If ``True`` (default), raise ``ValueError`` on any validation error.
+        set to False if you want to keep running even with bad config (risky)
+
+    Returns
+    -
+    dict
+        The validated config dict (also stored as the global ``_CFG``).
+    """
+    global _CFG
+    global MAX_TIME, HARD_LIMIT, SEED, NOISE, STOCHASTIC_DEMAND, GENERATOR_NOISE, STOCHASTIC_SUPPLY, SCENARIO, N_RUNS
+    global PRIORITY_RULE, ALPHA, BETA
+    global ALLOCATION_METHOD, PRIORITY_RULE_WATER, ALPHA_WATER, BETA_WATER
+    global GLOBAL_VEHICLE_COUNT
+    global REPAIR_LAMBDA, REPAIR_POLICY, REPAIR_CREW_COUNT, ALPHA_SCORE, BETA_SCORE
+    global NETWORK_GRAPHML, FAILURE_SCENARIOS, RESULTS_ROOT
+    global ALL_PARAMETERS
+
+    path = Path(config_path)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Config file not found: {path.resolve()}\n"
+            "Pass the path with --config (CLI) or load_config(config_path=...) in code."
+        )
+
+    with path.open() as fh:
+        cfg: Dict[str, Any] = json.load(fh)
+
+    # Apply CLI / programmatic overrides.
+    if overrides:
+        for dotted_key, value in overrides.items():
+            parts = dotted_key.split(".", 1)
+            if len(parts) != 2:
+                raise ValueError(
+                    f"Override key '{dotted_key}' must be in 'section.key' format"
+                )
+            section, key = parts
+            cfg.setdefault(section, {})[key] = value
+
+    errors = _validate_config(cfg)
+    if errors:
+        msg = "Config validation failed:\n" + "\n".join(f"  * {e}" for e in errors)
+        if strict:
+            raise ValueError(msg)
+        for e in errors:
+            warnings.warn(f"[config] {e}", stacklevel=2)
+
+    # Populate module-level constants.
+    _CFG = cfg
+
+    MAX_TIME          = int(_CFG["general"]["max_time"])
+    HARD_LIMIT        = int(_CFG["general"]["hard_limit"])
+    SEED              = int(_CFG["general"]["seed"])
+    NOISE             = float(_CFG["general"]["noise"])
+    STOCHASTIC_DEMAND = bool(_CFG["general"]["stochastic_demand"])
+    STOCHASTIC_SUPPLY = bool(_CFG["general"].get("stochastic_supply", False))
+    GENERATOR_NOISE   = float(_CFG["general"].get("generator_noise",   0.0))
+    SCENARIO          = str(_CFG["general"]["SCENARIO"])
+    N_RUNS            = int(_CFG["general"]["N_RUNS"])
+
+    PRIORITY_RULE     = str(_CFG["power"]["PRIORITY_RULE"]).lower()
+    ALPHA             = float(_CFG["power"]["ALPHA"])
+    BETA              = float(_CFG["power"]["BETA"])
+
+    ALLOCATION_METHOD   = str(_CFG["water"]["ALLOCATION_METHOD"]).lower()
+    PRIORITY_RULE_WATER = str(_CFG["water"]["PRIORITY_RULE_WATER"]).lower()
+    ALPHA_WATER         = float(_CFG["water"]["ALPHA_WATER"])
+    BETA_WATER          = float(_CFG["water"]["BETA_WATER"])
+
+    GLOBAL_VEHICLE_COUNT = int(_CFG["vehicles"]["global_vehicle_count"])
+
+    REPAIR_LAMBDA     = float(_CFG["repair"]["REPAIR_LAMBDA"])
+    REPAIR_POLICY     = str(_CFG["repair"]["policy"])
+    REPAIR_CREW_COUNT = int(_CFG["repair"]["repair_crew_count"])
+    ALPHA_SCORE       = float(_CFG["repair"]["ALPHA_SCORE"])
+    BETA_SCORE        = float(_CFG["repair"]["BETA_SCORE"])
+
+    NETWORK_GRAPHML   = Path(_CFG["paths"]["network_graphml"])
+    FAILURE_SCENARIOS = Path(_CFG["paths"]["failure_scenarios"])
+    RESULTS_ROOT      = Path(_CFG["paths"]["results_root"])
+
+    ALL_PARAMETERS    = _CFG
+
+    # Base results root is created here; scenario subfolders are created in run_single().
+    # (exist_ok=True so rerunning doesnt crash if the folder already exists)
+    RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
+
+    return _CFG
+
 
 def apply_to_model_kwargs(**overrides) -> Dict[str, Any]:
-    """Return a kwargs‑dict ready for `NetworkModel(**...)`.
+    """Return a kwargs-dict ready for ``NetworkModel(**...)``.
 
-    You *can* still pass explicit arguments later; this helper just centralises
-    the mapping from CONFIG titles → constructor kwargs so you don’t forget one.
+    Centralises the mapping from config constants to constructor kwargs.
+    Any keyword argument passed here overrides the corresponding global.
     """
     kw = dict(
         stochastic_demand=STOCHASTIC_DEMAND,
         noise=NOISE,
+        stochastic_supply=STOCHASTIC_SUPPLY,
+        generator_noise=GENERATOR_NOISE,
         priority_policy=REPAIR_POLICY,
-        #global_vehicle_count=GLOBAL_VEHICLE_COUNT,
-        #repair_crew_count    = REPAIR_CREW_COUNT,
     )
     kw.update(overrides)
     return kw
 
-# -----------------------------------------------------------------------------
-# 5 ▸ expose the raw dict in case advanced code needs it -----------------------
-# -----------------------------------------------------------------------------
-ALL_PARAMETERS: Dict[str, Any] = _CFG  # last resort access
 
-# -----------------------------------------------------------------------------
-# EOF -------------------------------------------------------------------------
-
-import logging, sys
-from functools import singledispatchmethod
-
-# ---------- pretty logger -------------------------------------------------
+# ---- pretty logger -
 logging.basicConfig(
     stream=sys.stdout,
     level=logging.INFO,
@@ -165,11 +309,12 @@ log = logging.getLogger("power")
 def _g(s): return f"\x1b[32m{s}\x1b[0m"   # green
 def _r(s): return f"\x1b[31m{s}\x1b[0m"   # red
 def _y(s): return f"\x1b[33m{s}\x1b[0m"   # yellow
-# put this right under the import section ––––––––––––––––––––––
+# flags for debug output:
 DEBUG_STAGE   = True   # log once in every stage method
 DEBUG_SNAPSHOT = False  # log once at end-of-tick
 # flip either flag when you want to zoom in / out
-# --------------------------------------------------------------
+# set both to False before submitting runs (slows things down a lot)
+#---
 
 
 
@@ -178,35 +323,14 @@ def dbg(msg):                      # compact debug print
 
 
 
-# @register_line_magic
-# def cleanup(line):
-#     """Magic to clean up variables, clear garbage, and report memory status."""
-#     vars_to_keep = {'In', 'Out', 'exit', 'quit', 'cleanup', 'get_ipython'}
-#     user_vars = [var for var in globals() if var not in vars_to_keep and not var.startswith("__")]
-#
-#     for var in user_vars:
-#         del globals()[var]
-#
-#     gc.collect()
-#
-#     print(" Cleaned up variables and triggered garbage collection.")
 
-# # G = nx.read_graphml(network_file)
-
-# G.is_directed()
-
-# isolated_nodes = [node for node in G.nodes() if nx.is_isolate(G, node)]
-# isolated_nodes
-
-# list(G.nodes(data=True))
-
-class PowerDebugMixin:
+class InfraDebug:
     _tickstamp = -1                  # end-of-tick snapshot marker
 
     # helper for neat fixed-width columns
     def _fmt(self, v):
         if isinstance(v, bool):  return "ON " if v else "OFF"
-        if v is None:            return "–– "
+        if v is None:            return "--- "
         return f"{v:>4}"
 
     # return the first attribute that exists on self
@@ -262,68 +386,116 @@ class EventManager:
         self.events.append(event)
 
     def load_failure_events_from_config(self, config_file):
-        """Load failure events from a configuration file."""
+        """Load failure and capacity-change events from a configuration file.
+
+        Supported event types
+        ---
+        ``"failure"`` (default)
+            Mark the listed agents as physically failed and dispatch repair crews.
+
+        ``"capacity_reduction"``
+            Reduce a generator's output capacity to ``reduced_capacity`` without
+            marking it as failed.  The generator stays operational — it just
+            produces less power.  No repair crew is dispatched.
+
+        ``"capacity_restore"``
+            Restore a generator's capacity.  If ``restore_capacity`` is given,
+            that value is used; otherwise the generator's original
+            ``nominal_capacity`` (read from the GraphML) is restored.
+        """
         with open(config_file, 'r') as f:
             config_data = json.load(f)
 
-
-
-
         for event in config_data["failure_events"]:
-            time_step = event["time_step"]
-            print("time_step",time_step)
-            resources = event["agents"]
-            print("resource_names",resources)
-            #condition = event.get("condition", "manual")  # Default condition is "manual"
-            # ── EventManager.load_failure_events_from_config ──────────────────────
-            print(f"[DEBUG] scheduling failure of {resources} at t={time_step}")
+            time_step  = event["time_step"]
+            resources  = event["agents"]
+            event_type = event.get("type", "failure")
 
+            print(f"[DEBUG] scheduling '{event_type}' for {resources} at t={time_step}")
 
-            # Define the failure action based on the condition
-            def failure_event_action(model, resource_ids= resources):
-                """
-                Trigger a failure for every resource-name in *resource_ids*
-                (e.g. ["Transformer4", "Pump3", .]).
+            # FAILURE
+            if event_type == "failure":
 
-                • Sets the physical_status and operational flags on the real asset
-                  (transformer, pump, etc.).
-                • Opens the associated RepairTask and unblocks its spur road.
-                • Registers that task with the RepairManager so a crew is dispatched.
-                """
-                for resource in resource_ids:
+                def failure_event_action(model, resource_ids=resources):
+                    for resource in resource_ids:
+                        func_agent = model.assets_by_resource.get(resource)
+                        task_agent = model.tasks_by_resource.get(resource)
+                        if func_agent is None or task_agent is None:
+                            print(f"[failure_event_action] Resource '{resource}' not found.")
+                            continue
+                        func_agent.physical_status = "failed"
+                        func_agent.operational     = False
+                        print(f"[DEBUG]   {resource} set to FAILED, task {task_agent.custom_id} opened")
+                        model._close_downstream_links(func_agent)
+                        task_agent.operational = False
+                        model._unblock_task_spur(resource)
+                        model.repair_manager.register_failure(task_agent)
+                        print(f"[failure_event_action] {resource} failed; "
+                              f"{task_agent.custom_id} dispatched.")
 
-                    # ─── look up the two agents that share the same resource label ──
-                    func_agent = model.assets_by_resource.get(resource)
-                    task_agent = model.tasks_by_resource.get(resource)
+                self.add_event(Event(time_step, failure_event_action,
+                                     f"Failure of {resources}"))
 
-                    if func_agent is None or task_agent is None:
-                        print(f"[failure_event_action] Resource “{resource}” not found.")
-                        continue
+            # CAPACITY REDUCTION
+            elif event_type == "capacity_reduction":
+                reduced_capacity = event.get("reduced_capacity")
+                if reduced_capacity is None:
+                    raise ValueError(
+                        f"Event at t={time_step} is type 'capacity_reduction' "
+                        "but is missing the 'reduced_capacity' field."
+                    )
 
-                    # ── 1 ·  mark the functionality node failed ────────────────────
-                    func_agent.physical_status = "failed"
-                    func_agent.operational     = False
+                def capacity_reduction_action(
+                    model,
+                    resource_ids=resources,
+                    new_cap=float(reduced_capacity),
+                ):
+                    for resource in resource_ids:
+                        agent = model.assets_by_resource.get(resource)
+                        if agent is None:
+                            print(f"[capacity_reduction] Resource '{resource}' not found.")
+                            continue
+                        if not isinstance(agent, GeneratePower):
+                            print(f"[capacity_reduction] '{resource}' is not a "
+                                  "GeneratePower agent — skipping.")
+                            continue
+                        agent.power_capacity = new_cap
+                        print(f"[capacity_reduction] {resource} capacity reduced "
+                              f"to {new_cap} (was {agent.nominal_capacity})")
 
-                    print(f"[DEBUG]   {resource} set to FAILED, task {task_agent.custom_id} opened")
+                self.add_event(Event(time_step, capacity_reduction_action,
+                                     f"Capacity reduction of {resources} to {reduced_capacity}"))
 
+            # CAPACITY RESTORE
+            elif event_type == "capacity_restore":
+                restore_capacity = event.get("restore_capacity")
 
-                    # shut off first-hop power / road links if this is a power or vehicle asset
-                    model._close_downstream_links(func_agent)
+                def capacity_restore_action(
+                    model,
+                    resource_ids=resources,
+                    override_cap=float(restore_capacity) if restore_capacity is not None else None,
+                ):
+                    for resource in resource_ids:
+                        agent = model.assets_by_resource.get(resource)
+                        if agent is None:
+                            print(f"[capacity_restore] Resource '{resource}' not found.")
+                            continue
+                        if not isinstance(agent, GeneratePower):
+                            print(f"[capacity_restore] '{resource}' is not a "
+                                  "GeneratePower agent — skipping.")
+                            continue
+                        target = override_cap if override_cap is not None else agent.nominal_capacity
+                        agent.power_capacity = target
+                        print(f"[capacity_restore] {resource} capacity restored to {target}")
 
-                    # ── 2 ·  open the RepairTask (“red dot”) and unblock its spur ──
-                    task_agent.operational = False                 # task turns red
-                    model._unblock_task_spur(resource)             # road edge now drivable
+                self.add_event(Event(time_step, capacity_restore_action,
+                                     f"Capacity restore of {resources}"))
 
-                    # ── 3 ·  hand the job to the repair manager ────────────────────
-                    model.repair_manager.register_failure(task_agent)
-
-                    print(f"[failure_event_action] {resource} failed; "
-                          f"{task_agent.custom_id} dispatched.")
-
-
-            # Add the failure event to the events list
-            self.add_event(Event(time_step, failure_event_action, f"Failure of {resources}"))
-
+            else:
+                raise ValueError(
+                    f"Unknown event type '{event_type}' at t={time_step}. "
+                    "Valid types: 'failure', 'capacity_reduction', 'capacity_restore'."
+                )
     def check_and_trigger_events(self, model, current_time_step):
         """Check and trigger events scheduled for the current time step."""
         for event in self.events:
@@ -365,7 +537,7 @@ class FunctionalityAgent(Agent):
                 p_fail += self.stress_failure_prob
 
             if random.random() < p_fail:
-                # …it breaks
+                # ...it breaks
                 self.physical_status = "failed"
                 self.operational     = False
 
@@ -384,8 +556,8 @@ class FunctionalityAgent(Agent):
                 self.model._toggle_task_for_resource(self.resource,
                                                      open_task=False)
 
-    def is_under_stress(self): #TODO
-        # Implement logic based on load, upstream failures, etc.
+    def is_under_stress(self): #TODO - never got around to implementing this properly
+        # placeholder - would check load level, upstream failures, etc.
         return False
 
 
@@ -401,11 +573,13 @@ class FunctionalityAgent(Agent):
         #     if self.outage_duration > 0:
         #         self.model.total_outage_times.append(self.outage_duration)
         #         self.outage_duration = 0
+        # ^ keeping this for now, might bring it back for outage tracking
 
 
 
     def has_power_supply(self):
-        # For Generators and WatertTreatmentPlant(for now), they are self-supplied
+        # generators and WaterTreatmentPlant are self-supplied (no upstream needed)
+        # note: typo "WatertTreatmentPlant" in original graphml attr name, kept for consistency
         if isinstance(self, GeneratePower):
             return True
         # Check if any upstream agents are operational
@@ -458,7 +632,7 @@ class FunctionalityAgent(Agent):
     def service(self):      pass
     def direct(self):       pass
 
-#REPAIR_LAMBDA = 0.1
+#REPAIR_LAMBDA = 0.1  # moved to config, keeping this here just in case
 
 class RepairCrew(Agent):
     def __init__(self, model, custom_id):
@@ -473,13 +647,13 @@ class RepairCrew(Agent):
         self.current_target = task_agent
         self.travel_left    = travel_ticks
         self.repair_left    = repair_ticks
-        print(f" {self.custom_id} → {task_agent.custom_id} "
+        print(f" {self.custom_id} -> {task_agent.custom_id} "
               f"(travel={travel_ticks}, repair={repair_ticks})")
 
-    # ------------------------------------------------------------------
+    #-
     def complete_repair(self):
         """
-        Crew has spent the required time at current_target → restore the asset and
+        Crew has spent the required time at current_target -> restore the asset and
         reopen any switches that were forced off by upstream failures.
         """
         print(f"[DEBUG]   REPAIRED {self.current_target.custom_id}  "
@@ -494,7 +668,7 @@ class RepairCrew(Agent):
             asset.physical_status = "intact"
             asset.operational = True
 
-        # weighted‐outage bookkeeping (unchanged) ─────────────────────
+        # weighted-outage bookkeeping (unchanged)
         if asset:
             hrs = getattr(asset, "outage_duration", 0)
             if getattr(asset, "criticality", None) is not None:
@@ -503,26 +677,26 @@ class RepairCrew(Agent):
                 self.model.metrics["svs_weighted_outage"] += asset.svs * hrs
             asset.outage_duration = 0
 
-        # Mark the RepairTask node “done” and close its spur‐road
+        # Mark the RepairTask node “done” and close its spur-road
         task.operational = True
         self.model._toggle_task_for_resource(task.resource, open_task=False)
 
-        print(f"🔧 {self.custom_id} repaired {task.custom_id}")
+        print(f"[done] {self.custom_id} repaired {task.custom_id}")
 
         #  Remove bookkeeping from RepairManager
         self.model.repair_manager.failed_agents.discard(task)
         self.model.repair_manager.under_repair.pop(task.custom_id, None)
 
-        # ── ④ NEW: reopen any switches that were forced off earlier ────
+        # reopen any switches that were forced off earlier
         #     We stored them all in model.temporarily_closed_switches.  Now flip them back ON.
         for switch_node in list(self.model.temporarily_closed_switches):
             switch_node.switch = True
             # (optional) if a TransportPower subclass needs to recalc, call ._auto_log() here:
             switch_node._auto_log()
-            # remove from the global set so we don’t re‐open it again on the next repair
+            # remove from the global set so we don’t re-open it again on the next repair
             self.model.temporarily_closed_switches.discard(switch_node)
 
-        # ⑤ Finish resetting this crew
+        # Finish resetting this crew
         self.state = "idle"
         self.current_target = None
 
@@ -531,7 +705,8 @@ class RepairCrew(Agent):
 
 
     def repair(self):                    # Just added
-        # --- run at most once per global tick --------------------------
+        # --- run at most once per global tick --
+        # (had a bug where crews were being called multiple times per step, this fixes it)
         tick = self.model.schedule.time
         if getattr(self, "_last_tick", -1) == tick:
             return                       # already done this tick
@@ -542,7 +717,7 @@ class RepairCrew(Agent):
             self.model.repair_manager.update_repairs()
             self.model.repair_manager.assign_repairs()
 
-        # ── travel phase ────────────────────────────────────────────
+        # travel phase
         if self.state == "travel":
             self.travel_left -= 1
             # add 1 tick of travel for this crew
@@ -554,10 +729,10 @@ class RepairCrew(Agent):
                 print(f"{self.custom_id} arrived at {self.current_target.custom_id}")
             return                          # done for this tick
 
-        # ── on-site repair phase ────────────────────────────────────
+        # on-site repair phase
         if self.state == "repairing":
             self.repair_left -= 1
-            print(f"{self.custom_id} repairing … {self.repair_left} tick(s) left")
+            print(f"{self.custom_id} repairing ... {self.repair_left} tick(s) left")
             if self.repair_left == 0:
                 self.complete_repair()      # flips back to idle
 
@@ -587,7 +762,7 @@ class RepairManager:
         self.repair_log = []
         self.policy = policy
 
-    # ── RepairManager helpers ─────────────────────────────────────────────
+    # RepairManager helpers
     def _dependency_depth(self, agent):
         """
         Number of upstream hops to the nearest root.
@@ -611,37 +786,41 @@ class RepairManager:
 
 
 
-    # ---------------- priority selector -----------------
+    # --- priority selector 
     def _priority_key(self, agent):
         """
         Build the tuple Python’s default sort (ascending) will use.
-        Smaller numbers → higher priority.
+        Smaller numbers -> higher priority.
+
+        note: took a while to get the sign conventions right here—
+        negating svs/crit so ascending sort gives highest priority first
         """
 
-        # ------------------------------------------------------------------
+        #-
         # 1) Pull the raw attributes, substituting safe defaults if missing
-        # ------------------------------------------------------------------
+        #-
         svs   = getattr(agent, "svs",          0)              # 0 = no vulnerability
         crit  = getattr(agent, "criticality",  0)              # 0 = non-critical
         depth = self._dependency_depth(agent)  or float("inf") # deeper = worse
         dist  = self.closest_residential_distance(agent) or float("inf")
-        print("Criticality:::",crit)
+        print(f"[REPAIR KEY] {agent.custom_id[:50]:<50}  "
+              f"SVS={svs}  Crit={crit}  policy={self.policy}")
 
         #  NOTE on signs:
         #  • We return  *negative* SVS / Criticality when we want
-        #    “high score ⇒ higher priority”, because Python sorts ascending.
+        #    “high score => higher priority”, because Python sorts ascending.
         #  • Depth and distance we leave positive, because shallower / nearer
         #    really is a smaller number.
 
-        # ------------------------------------------------------------------
+        #-
         # 2) Assemble the key according to the chosen policy
-        # ------------------------------------------------------------------
+        #-
         if self.policy == "S1":                       # === SVS first =========
-            # priority = (high SVS) ► (shallow depth) ► (short distance) ► (criticality)
+            # priority = (high SVS) -> (shallow depth) -> (short distance) -> (criticality)
             return (-svs, -crit, depth, dist)
 
         elif self.policy == "S2":                     # === Criticality first ==
-            # priority = (high criticality) ► (high SVS) ► (shallow / near)
+            # priority = (high criticality) -> (high SVS) -> (shallow / near)
             return (-crit, -svs, depth, dist)
 
         elif self.policy == "S3":                     # === Weighted blend =====
@@ -650,9 +829,9 @@ class RepairManager:
             blended = alpha * svs + beta * crit          # higher = better
             return (-blended, depth, dist, -crit, -svs)
 
-        # ------------------------------------------------------------------
+        #-
         # 3) Anything else is a mis-configuration
-        # ------------------------------------------------------------------
+        #-
         raise ValueError(
             f"Unknown repair policy '{self.policy}'. "
             "Valid options are 'S1', 'S2', or 'S3'."
@@ -676,11 +855,11 @@ class RepairManager:
             self.under_repair.pop(task.custom_id, None)
 
 
-    # ─── RepairManager (replace helper) ─────────────────────────────────────
+    # RepairManager (replace helper)
     def _closest_depot(self, target_id: str) -> tuple[str | None, float]:
         best_d, best_dep = float("inf"), None
         for depot in self.model.depots:                          # residential buildings
-            roads = self.model.build_repair_subgraph(target_id)  # <─ NEW
+            roads = self.model.build_repair_subgraph(target_id)  # new
             try:
                 d = nx.shortest_path_length(roads, depot, target_id, weight="length")
                 if d < best_d:
@@ -697,15 +876,15 @@ class RepairManager:
         idle_crews = [c for c in self.model.repair_crews if c.state == "idle"]
         candidates = [a for a in self.failed_agents if a.custom_id not in self.under_repair]
 
-        dbg(f"idle_crews   → {[c.custom_id for c in idle_crews]}")
-        dbg(f"candidates   → {[t.custom_id for t in candidates]}")
+        dbg(f"idle_crews   -> {[c.custom_id for c in idle_crews]}")
+        dbg(f"candidates   -> {[t.custom_id for t in candidates]}")
 
 
         if not idle_crews or not candidates:
             dbg("early return — nothing to assign")
             return
 
-        sorted_agents = sorted(candidates,key=self._priority_key,)#reverse=True
+        sorted_agents = sorted(candidates,key=self._priority_key,)#reverse=True -- dont uncomment, signs are flipped in key
 
 
 
@@ -715,41 +894,47 @@ class RepairManager:
             target = sorted_agents.pop(0)
             # road_sub = self.model.crew_subgraph()
             # distance  = nx.shortest_path_length(road_sub, source=depot_id,target=target.custom_id,weight="length")
+            # _closest_depot already uses build_repair_subgraph, which:
+            #   • excludes blocked/restricted edges
+            #   • only opens repair_only spur roads for the specific target asset
+            #   • uses Euclidean length weighting (not raw hop count)
+            # So distance is the correct weighted travel distance — no recomputation needed.
             depot_id, distance = self._closest_depot(target.custom_id)
-            #road_sub = self.model.crew_subgraph()
 
-            dbg(f"{crew.custom_id} → {target.custom_id}  (dist={distance:.0f} m)")
+            if depot_id is None:
+                # No reachable path exists (all routes blocked) — skip this target
+                dbg(f"No path to {target.custom_id} — skipping")
+                continue
 
-            #  add this ↓ so we know who goes where
-            print(f"[DEBUG]   {crew.custom_id} → {target.custom_id} "f"(depot={depot_id}, dist={distance:.0f} m)")
+            dbg(f"{crew.custom_id} -> {target.custom_id}  (dist={distance:.1f} m)")
+            print(f"[DEBUG]   {crew.custom_id} -> {target.custom_id} "
+                  f"(depot={depot_id}, dist={distance:.1f} m)")
 
-
-            # draw     = np.random.exponential(scale = 1 / REPAIR_LAMBDA)  # real-valued
-            # repair_time = max(1, math.ceil(draw))                           # ≥ 1 tick
-            # crew.assign_repair(target, repair_time)
-
-            #distance_edges = self._closest_depot(target.custom_id)[1]   # returns hop count
-            path_edges = nx.shortest_path_length(self.model.graph, depot_id, target.custom_id)  # hop count
-
+            # Convert Euclidean distance to travel ticks using the repair subgraph
+            # EDGES_PER_TICK controls crew speed (1 = one graph edge per tick)
             EDGES_PER_TICK = 1
-            travel_ticks   = max(1, ceil(path_edges / EDGES_PER_TICK))
-            draw          = np.random.exponential(scale = 1 / REPAIR_LAMBDA)
-            repair_ticks  = max(1, ceil(draw))
+            road_sub     = self.model.build_repair_subgraph(target.custom_id)
+            try:
+                hop_count = nx.shortest_path_length(road_sub, depot_id, target.custom_id)
+            except (nx.NetworkXNoPath, nx.NodeNotFound):
+                hop_count = max(1, int(distance))   # fallback: use distance if hops unavailable
+            travel_ticks  = max(1, ceil(hop_count / EDGES_PER_TICK))
+
+            draw         = np.random.exponential(scale=1 / REPAIR_LAMBDA)
+            repair_ticks = max(1, ceil(draw))
             crew.assign_repair(target, travel_ticks, repair_ticks)
-
-
-
 
             self.under_repair[target.custom_id] = crew
             self.repair_log.append({
-                "time_assigned": self.model.schedule.time,
-                "agent_id": target.custom_id,
-                "crew_id": crew.custom_id,
-                "travel_ticks": travel_ticks,
-                "repair_ticks": repair_ticks,
-                "priority_score": getattr(target, "svs", None)
+                "time_assigned"  : self.model.schedule.time,
+                "agent_id"       : target.custom_id,
+                "crew_id"        : crew.custom_id,
+                "travel_ticks"   : travel_ticks,
+                "repair_ticks"   : repair_ticks,
+                "priority_score" : getattr(target, "svs", None)
                                    or getattr(target, "criticality", None),
-                "distance_hops": path_edges
+                "distance_m"     : round(distance, 1),   # renamed: was hop count, now metres
+                "hop_count"      : hop_count,
             })
 
     def closest_residential_distance(self, agent):
@@ -762,11 +947,22 @@ class RepairManager:
                     min_dist = dist
         return min_dist
 
-class GeneratePower(PowerDebugMixin,FunctionalityAgent):
+class GeneratePower(InfraDebug,FunctionalityAgent):
     def __init__(self, model, properties):
         super().__init__(model, properties)
         self.custom_id = properties["node_id"]
-        self.power_capacity = 250 #properties.get("Power_Capacity", 200)#250
+        # Read full capacity from the GraphML node attribute.
+        # Raise clearly if the attribute is missing so misconfigured networks
+        # are caught at startup rather than silently producing zero output.
+        raw_cap = properties.get("Power_Capacity")
+        if raw_cap is None:
+            # this error bit us early on -- make sure your graphml has Power_Capacity on every generator node
+            raise ValueError(
+                f"GeneratePower node '{self.custom_id}' is missing the "
+                "'Power_Capacity' attribute in the GraphML file."
+            )
+        self.power_capacity      = float(raw_cap)
+        self.nominal_capacity    = self.power_capacity   # remember the original
         self.power_output = 0
         # Set initial operational status based on properties
         self.operational = self.physical_status == 'intact'
@@ -783,21 +979,24 @@ class GeneratePower(PowerDebugMixin,FunctionalityAgent):
         return False  # Placeholder
 
     def generate(self):
-        # ── A. machine is broken ────────────────────────────────────
+        # A. machine is broken
         if not self.operational:
             self.power_output    = 0
             self.outage_duration += 1
             return               # nothing else to do this tick
 
-        # ── B. machine is healthy ──────────────────────────────────
-        #     (replace the next line with your real dispatch logic)
-        self.power_output = self.power_capacity        # or ← maybe 0
+        # B. machine is healthy
+        if self.model.stochastic_supply and self.model.generator_noise > 0:
+            sigma = self.model.generator_noise * self.power_capacity
+            self.power_output = max(0.0, random.gauss(self.power_capacity, sigma))
+        else:
+            self.power_output = self.power_capacity
 
         if self.power_output == 0:
-            # physically intact BUT supplying nothing  → count as outage
+            # physically intact BUT supplying nothing  -> count as outage
             self.outage_duration += 1
         else:
-            # delivering power normally  → reset clock
+            # delivering power normally  -> reset clock
             self.outage_duration = 0
 
         self.powered = (self.power_output > 0)
@@ -832,7 +1031,7 @@ class GeneratePower(PowerDebugMixin,FunctionalityAgent):
                 # we still push child_id so we can keep recursing.)
                 stack.append(child_id)
 
-class DistributePower(PowerDebugMixin,FunctionalityAgent):
+class DistributePower(InfraDebug,FunctionalityAgent):
     def __init__(self, model, properties):
         super().__init__(model, properties)
         self.custom_id = properties["node_id"]
@@ -849,42 +1048,61 @@ class DistributePower(PowerDebugMixin,FunctionalityAgent):
 
 
     #Get priorities
+    _POWER_FUNCS = {
+        'GeneratePower', 'DistributePower', 'TransportPower', 'PassPower', 'ConsumePower'
+    }
+
+    def get_max_consumer_metrics(self, start_node, metrics):
+        """
+        Walks downstream from start_node (BFS), following ONLY power
+        infrastructure edges, and returns the MAXIMUM metric value found
+        across ALL reachable Consumer nodes.  Returns None if none found.
+        Restricting to power edges prevents the BFS from crossing into
+        vehicle/road/water links that connect buildings across communities.
+        """
+        queue = deque([start_node])
+        visited = set()
+        best = None
+        while queue:
+            current_node = queue.popleft()
+            if current_node in visited:
+                continue
+            visited.add(current_node)
+            if self.model.graph.nodes[current_node].get('type') == 'Consumer':
+                val = self.model.graph.nodes[current_node].get(metrics)
+                if val is not None:
+                    val = float(val)
+                    best = val if best is None else max(best, val)
+                # do NOT return — continue BFS to find all consumers
+            for _, neighbor in self.model.graph.out_edges(current_node):
+                if self.model.graph.nodes[neighbor].get('Functionality') in self._POWER_FUNCS:
+                    queue.append(neighbor)
+        return best
+
     def get_priority(self, downstream_ids, rule=None):
         """
-        Returns downstream_ids ordered from highest- to lowest-priority
-        according to the chosen rule.
+        Returns downstream_ids ordered from highest- to lowest-priority.
+        Scores are taken from the MAXIMUM metric value across all downstream
+        Consumer nodes reachable via power edges, so that intermediate
+        powerlines/switches inherit the highest SVS/Criticality of any
+        community they serve.
         """
         if rule is None:
             rule = PRIORITY_RULE.lower()
 
         def score(ag):
+            # Aggregate max across all reachable consumers
+            svs  = self.get_max_consumer_metrics(ag.custom_id, "SVS")  or 0.0
+            crit = self.get_max_consumer_metrics(ag.custom_id, "Criticality") or 0.0
             if rule == "svs":
-                return getattr(ag, "svs", 0.0)
+                return (svs, crit)          # tie-break: equal SVS -> higher crit first
             elif rule == "criticality":
-                return getattr(ag, "criticality", 0.0)
-            else:                                 # "weighted"
-                svs  = getattr(ag, "svs", 0.0)
-                crit = getattr(ag, "criticality", 0.0)
-                return ALPHA * svs + BETA * crit
+                return (crit, svs)          # tie-break: equal criticality -> higher SVS first
+            else:                           # "weighted"
+                return (ALPHA * svs + BETA * crit, svs)   # tie-break on raw SVS
 
-        # build once, sort once
         downstream_objs = [self.model.all_agents[i] for i in downstream_ids]
         return [a.custom_id for a in sorted(downstream_objs, key=score, reverse=True)]
-
-
-    def get_first_consumer_metrics(self, start_node, metrics):
-        """
-            This function retrieves the metrics from the first downstream consumer node
-            for a given starting node in the graph.
-        """
-        queue = deque([start_node])
-        while queue:
-            current_node = queue.popleft()
-            if self.model.graph.nodes[current_node]['type'] == 'Consumer':
-                return {start_node: self.model.graph.nodes[current_node][metrics]}
-            for _, neighbor in self.model.graph.out_edges(current_node):
-                queue.append(neighbor)
-        return {start_node: None}
 
     def collect_power_demand(self):
         total_demand = 0
@@ -949,14 +1167,16 @@ class DistributePower(PowerDebugMixin,FunctionalityAgent):
         self._auto_log()
 
 
-        # ── DistributePower ----------------------------------------------------------
-    def load_shedding(self, downstream_agents, rule=PRIORITY_RULE):
+        # -- DistributePower
+    def load_shedding(self, downstream_agents, rule=None):
         """
         Allocate self.power_capacity among *direct* downstream_agents.
         No recursion: each child will run its own load_shedding()
         later when the scheduler reaches it.
         """
-        if not self.switch:                       # line open → nothing to shed
+        if rule is None:
+            rule = PRIORITY_RULE
+        if not self.switch:                       # line open -> nothing to shed
             for aid in downstream_agents:
                 self.model.all_agents[aid].power_capacity = 0
             return
@@ -983,11 +1203,9 @@ class DistributePower(PowerDebugMixin,FunctionalityAgent):
             self.switches[each]    = give > 0
             available_capacity    -= give
 
-        # 3) stop here  ←——  NO recursive call
+        # 3) stop here = NO recursive call
 
 
-    # in DistributePower (and TransportPower) -----------------
-    # in DistributePower (and TransportPower) -----------------
     def propagate_switch_off(self, agent_id, visited=None):
         if visited is None:
             visited = set()
@@ -999,7 +1217,7 @@ class DistributePower(PowerDebugMixin,FunctionalityAgent):
         if not agent or not agent.operational:
             return
 
-        #   NEW: check if at least one upstream supplier is still powered
+        #  check if at least one upstream supplier is still powered
         upstream = [
             self.model.all_agents[u]
             for u, _ in self.model.graph.in_edges(agent_id)
@@ -1016,7 +1234,7 @@ class DistributePower(PowerDebugMixin,FunctionalityAgent):
         for _, dest in self.model.graph.out_edges(agent_id):
             self.propagate_switch_off(dest, visited)
 
-class TransportPower(PowerDebugMixin,FunctionalityAgent):
+class TransportPower(InfraDebug,FunctionalityAgent):
     def __init__(self, model, properties):
         super().__init__(model, properties)
         self.custom_id = properties["node_id"]
@@ -1036,43 +1254,57 @@ class TransportPower(PowerDebugMixin,FunctionalityAgent):
     #Get priorities
     def get_priority(self, downstream_ids, rule=None):
         """
-        Returns downstream_ids ordered from highest- to lowest-priority
-        according to the chosen rule.
+        Returns downstream_ids ordered from highest- to lowest-priority.
+        Scores are taken from the MAXIMUM metric value across all downstream
+        Consumer nodes reachable via power edges, so that intermediate
+        powerlines/switches inherit the highest SVS/Criticality of any
+        community they serve.
         """
         if rule is None:
             rule = PRIORITY_RULE.lower()
 
         def score(ag):
+            svs  = self.get_max_consumer_metrics(ag.custom_id, "SVS") or 0.0
+            crit = self.get_max_consumer_metrics(ag.custom_id, "Criticality") or 0.0
             if rule == "svs":
-                print("SVSSVS")
-                return getattr(ag, "svs", 0.0)
+                return (svs, crit)          # tie-break: equal SVS -> higher crit first
             elif rule == "criticality":
-                return getattr(ag, "criticality", 0.0)
-            else:                                 # "weighted"
-                svs  = getattr(ag, "svs", 0.0)
-                crit = getattr(ag, "criticality", 0.0)
-                return ALPHA * svs + BETA * crit
+                return (crit, svs)          # tie-break: equal criticality -> higher SVS first
+            else:                           # "weighted"
+                return (ALPHA * svs + BETA * crit, svs)   # tie-break on raw SVS
 
-        # build once, sort once
         downstream_objs = [self.model.all_agents[i] for i in downstream_ids]
-        print("DEBUG scores:",[(a.custom_id, getattr(a, "svs", None)) for a in downstream_objs])
-
         return [a.custom_id for a in sorted(downstream_objs, key=score, reverse=True)]
 
 
-    def get_first_consumer_metrics(self, start_node, metrics):
+    _POWER_FUNCS = {
+        'GeneratePower', 'DistributePower', 'TransportPower', 'PassPower', 'ConsumePower'
+    }
+
+    def get_max_consumer_metrics(self, start_node, metrics):
         """
-            This function retrieves the metrics from the first downstream consumer node
-            for a given starting node in the graph.
+        Walks downstream from start_node (BFS), following ONLY power
+        infrastructure edges, and returns the MAXIMUM metric value found
+        across ALL reachable Consumer nodes.  Returns None if none found.
         """
         queue = deque([start_node])
+        visited = set()
+        best = None
         while queue:
             current_node = queue.popleft()
-            if self.model.graph.nodes[current_node]['type'] == 'Consumer':
-                return {start_node: self.model.graph.nodes[current_node][metrics]}
+            if current_node in visited:
+                continue
+            visited.add(current_node)
+            if self.model.graph.nodes[current_node].get('type') == 'Consumer':
+                val = self.model.graph.nodes[current_node].get(metrics)
+                if val is not None:
+                    val = float(val)
+                    best = val if best is None else max(best, val)
+                # do NOT return — continue BFS to find all consumers
             for _, neighbor in self.model.graph.out_edges(current_node):
-                queue.append(neighbor)
-        return {start_node: None}
+                if self.model.graph.nodes[neighbor].get('Functionality') in self._POWER_FUNCS:
+                    queue.append(neighbor)
+        return best
 
 
     def is_under_stress(self):
@@ -1083,7 +1315,7 @@ class TransportPower(PowerDebugMixin,FunctionalityAgent):
 
 
     def transport(self):
-        # ── per-tick guard ──────────────────────────────────────────────
+        # per-tick guard
         tick = self.model.schedule.time
         if getattr(self, "_last_tick", -1) == tick:
             return
@@ -1123,7 +1355,7 @@ class TransportPower(PowerDebugMixin,FunctionalityAgent):
 
         self.power_demand = self.collect_power_demand()
         cap = self.power_capacity
-        if cap in (None, math.inf):                             # 0 or None ⇒ unlimited
+        if cap in (None, math.inf):                             # 0 or None => unlimited
             self.power_outflow = min(supply, self.power_demand)
         else:
             self.power_outflow = min(supply, cap, self.power_demand)
@@ -1138,7 +1370,7 @@ class TransportPower(PowerDebugMixin,FunctionalityAgent):
         #print(f"{self.custom_id} power outflow: {self.power_outflow}")
 
         self.powered = (self.power_outflow > 0)
-        # ── outage clock ──────────────────────────────────────────────
+        # outage clock
         # if self.power_outflow > 0:
         #     self.outage_duration = 0                   # service OK
         # else:
@@ -1160,12 +1392,14 @@ class TransportPower(PowerDebugMixin,FunctionalityAgent):
         #print(f"Powerline {self.custom_id} total power demand: {self.power_demand}")
         return self.power_demand
 
-    # ── TransportPower -----------------------------------------------------------
-    def load_shedding(self, downstream_agents, rule=PRIORITY_RULE):
+    # -- TransportPower
+    def load_shedding(self, downstream_agents, rule=None):
         """
         Same idea as above: allocate once to each direct child,
         let them shed in their own tick.
         """
+        if rule is None:
+            rule = PRIORITY_RULE
         if not self.switch:
             for aid in downstream_agents:
                 self.model.all_agents[aid].power_capacity = 0
@@ -1201,7 +1435,7 @@ class TransportPower(PowerDebugMixin,FunctionalityAgent):
             dest.switch         = give > 0
             available_capacity -= give
 
-            # ⬆ no recursive dest.load_shedding() call
+            #  no recursive dest.load_shedding() call
 
 
         # def propagate_switch_off(self, agent_id):
@@ -1211,7 +1445,6 @@ class TransportPower(PowerDebugMixin,FunctionalityAgent):
         #     for _, dest in self.model.graph.out_edges(agent_id):
         #         self.propagate_switch_off(dest)
 
-    # in DistributePower (and TransportPower) -----------------
     def propagate_switch_off(self, agent_id, visited=None):
         if visited is None:
             visited = set()
@@ -1223,7 +1456,7 @@ class TransportPower(PowerDebugMixin,FunctionalityAgent):
         if not agent or not agent.operational:
             return
 
-        #   NEW: check if at least one upstream supplier is still powered
+        #  check if at least one upstream supplier is still powered
         upstream = [
             self.model.all_agents[u]
             for u, _ in self.model.graph.in_edges(agent_id)
@@ -1240,11 +1473,11 @@ class TransportPower(PowerDebugMixin,FunctionalityAgent):
         for _, dest in self.model.graph.out_edges(agent_id):
             self.propagate_switch_off(dest, visited)
 
-# ─────────────────────────────────────────────────────────────
+# ---
 #  PASS-THROUGH NODES
 #      • PassPower: passes power
 #      • PassWater : passes water
-# ─────────────────────────────────────────────────────────────
+# ---
 class PassPower(TransportPower):
     """
     A purely passive switch – whatever power arrives upstream is
@@ -1265,7 +1498,7 @@ class PassPower(TransportPower):
             self.powered       = False
             return
 
-        # ── 1) How much power arrived from upstream? ────────────────
+        # 1) How much power arrived from upstream?
         upstream = [
             self.model.all_agents[u]
             for u, _ in self.model.graph.in_edges(self.custom_id)
@@ -1279,7 +1512,7 @@ class PassPower(TransportPower):
         # **Set this switch’s “capacity” to be exactly what came in.**
         self.power_capacity = self.power_outflow
 
-        # ── 2) What do the children need? ───────────────────────────
+        # 2) What do the children need?
         downstream_ids = [
             d for _, d in self.model.graph.out_edges(self.custom_id)
             if self.model.all_agents[d].operational
@@ -1289,7 +1522,7 @@ class PassPower(TransportPower):
             for d in downstream_ids
         )
 
-        # ── 3) Allocate ───────────────────────────────────────────────
+        # 3) Allocate
         if total_demand <= self.power_capacity:
             # Enough to satisfy all demands—give each child exactly its demand:
             for d in downstream_ids:
@@ -1297,7 +1530,7 @@ class PassPower(TransportPower):
                 child.power_capacity = child.power_demand
                 child.switch = (child.power_demand > 0)
         else:
-            # Shortage—let the normal load‐shedding logic (TransportPower) apply:
+            # Shortage—let the normal load-shedding logic (TransportPower) apply:
             super().load_shedding(downstream_ids, PRIORITY_RULE)
 
         self._auto_log()
@@ -1339,13 +1572,16 @@ Power availability is considered before water distribution occurs.
 TODO - I still need to ensure that the distribution to the waterpipes are done realistically??
 """
 
-class TreatWater(PowerDebugMixin,FunctionalityAgent):
+class TreatWater(InfraDebug,FunctionalityAgent):
     def __init__(self, model, properties):
         super().__init__(model, properties)
         self.custom_id = properties["node_id"]
-        self.production_capacity = 2500 #properties.get("Production_Capacity", 4000)  # Adjust
-        self.storage_capacity =1000 # properties.get("Storage_Capacity", 1000)
-        self.water_level = 500 # Start with partial storage of treated water
+        # production_capacity and storage_capacity intentionally kept at 2500/1000
+        # (below GraphML values of 4000/2000) to match paper scenario sizing
+        self.production_capacity = 2500
+        self.storage_capacity    = 1000
+        # Initial fill = 50% of storage so startup level scales with storage size
+        self.water_level = 0.5 * self.storage_capacity
         loc_str = properties.get("location", "0,0")
         self.location = tuple(map(float, loc_str.split(",")))
         self.repair_crew_assigned = False
@@ -1371,9 +1607,9 @@ class TreatWater(PowerDebugMixin,FunctionalityAgent):
           • refills its own storage,
           • updates self.outage_duration (+1 if no water delivered).
         """
-        delivered_any = False               # ← NEW flag
+        delivered_any = False              
 
-        # ── physical fault ──────────────────────────────────────────
+        # physical fault
         if not self.operational:
             self.available_power = 0
             print(f"{self.custom_id} is not operational.")
@@ -1396,7 +1632,7 @@ class TreatWater(PowerDebugMixin,FunctionalityAgent):
 
 
 
-        # ── pull power from upstream ConsumePower agents ────────────
+        # pull power from upstream ConsumePower agents
         upstream_edges = self.model.graph.in_edges(self.custom_id)
         upstream_pwr   = [self.model.all_agents[e[0]]
                           for e in upstream_edges
@@ -1406,10 +1642,10 @@ class TreatWater(PowerDebugMixin,FunctionalityAgent):
 
         if self.available_power == 0:
             print(f"{self.custom_id} has no power and cannot operate.")
-            self.outage_duration += 1        # ← outage tick
+            self.outage_duration += 1        #  outage tick
             return
 
-        # ── find operational pipelines with demand > 0 ──────────────
+        # find operational pipelines with demand > 0
         downstream_edges  = self.model.graph.out_edges(self.custom_id)
         downstream_pipes  = [self.model.all_agents[e[1]]
                              for e in downstream_edges
@@ -1430,7 +1666,7 @@ class TreatWater(PowerDebugMixin,FunctionalityAgent):
                 need   = p.water_demand
                 share  = 0 if demand == 0 else water_to_distribute * need / demand
                 if share > 0:
-                    delivered_any = True     # ← flip flag
+                    delivered_any = True     #  flip flag
                 p.receive_water(share)
                 print(f"{self.custom_id} allocated {share} units to '{p.custom_id}'.")
                 self.water_level -= share
@@ -1438,24 +1674,24 @@ class TreatWater(PowerDebugMixin,FunctionalityAgent):
         print(f"{self.custom_id} distributed {water_to_distribute} units of water. "
               f"Remaining water level: {self.water_level}")
 
-        # ── refill storage (production) ─────────────────────────────
+        # refill storage (production)
         space              = self.storage_capacity - self.water_level
         produced           = min(self.production_capacity, space)
         self.water_level  += produced
         print(f"{self.custom_id} produced {produced} units of treated water. "
               f"New water level: {self.water_level}")
 
-        # ── outage-duration update  (ONE place only) ────────────────
+        # outage-duration update  (ONE place only)
         if delivered_any:
             self.outage_duration = 0
         else:
             self.outage_duration += 1
 
-        # ── housekeeping ────────────────────────────────────────────
+        # housekeeping
         self.available_power = 0
         self._auto_log()
 
-class TransportWater(PowerDebugMixin,FunctionalityAgent):
+class TransportWater(InfraDebug,FunctionalityAgent):
     def __init__(self, model, properties):
         super().__init__(model, properties)
         self.custom_id = properties["node_id"]
@@ -1466,7 +1702,7 @@ class TransportWater(PowerDebugMixin,FunctionalityAgent):
         self.pipeline_closed = properties.get("pipeline_status", "open") == "closed"
 
         # run-time valve state (True = water can flow)
-        self.valve_open = not self.pipeline_closed          # ← NEW
+        self.valve_open = not self.pipeline_closed         
 
 
         self.incoming_water = 0           # buffer for this timestep
@@ -1483,9 +1719,9 @@ class TransportWater(PowerDebugMixin,FunctionalityAgent):
 
 
 
-    # --------------------------------------------------------------
+    #---
     # helper to toggle the valve at run-time (operator / repair crew)
-    # --------------------------------------------------------------
+    #---
     def toggle_valve(self, open_it: bool = True):
         self.valve_open = open_it
         # if we just closed the valve, zero out demand
@@ -1493,9 +1729,9 @@ class TransportWater(PowerDebugMixin,FunctionalityAgent):
             self.water_demand = 0
 
 
-    # --------------------------------------------------------------
+    #---
     def receive_water(self, amount):
-        # valve shut or pipe failed ⇒ no water enters
+        # valve shut or pipe failed => no water enters
         if not self.operational or not self.valve_open:
             self.incoming_water = 0
             return 0
@@ -1504,27 +1740,27 @@ class TransportWater(PowerDebugMixin,FunctionalityAgent):
 
 
 
-    # ──────────────────────────────────────────────────────────────────────────
+    # ---
     #  TransportWater.transport_w   (full method, outages included)
-    # ──────────────────────────────────────────────────────────────────────────
+    # ---
     def transport_w(self):
         """
-        One-tick water‐movement routine.
+        One-tick water-movement routine.
         • Delivers self.incoming_water to downstream agents
           according to ALLOCATION_METHOD.
         • Updates self.outage_duration:
-            +1  → no water delivered this tick
-            0   → reset whenever at least one downstream agent received water
+            +1  -> no water delivered this tick
+            0   -> reset whenever at least one downstream agent received water
         """
-        # ── guard 0: has this pipe already run in the current tick? ─────
+        # guard 0: has this pipe already run in the current tick?
         tick = self.model.schedule.time
-        if self._last_transport_tick == tick:        # ← already did the work
+        if self._last_transport_tick == tick:        #  already did the work
             return
         self._last_transport_tick = tick
-        # ── initialise helper flag ─────────────────────────────────────
+        # initialise helper flag
         delivered_any = False            # flips to True once something is delivered
 
-        # ── guard A: pipe failed or valve closed ───────────────────────
+        # guard A: pipe failed or valve closed
         if not self.operational or not self.valve_open:
             state = "CLOSED" if self.valve_open is False else "not operational"
             print(f"Pipeline '{self.custom_id}' is {state}.")
@@ -1532,13 +1768,13 @@ class TransportWater(PowerDebugMixin,FunctionalityAgent):
             self.outage_duration += 1
             return
 
-        # ── guard B: nothing to send ───────────────────────────────────
+        # guard B: nothing to send
         if self.incoming_water == 0:
             print(f"Pipeline '{self.custom_id}' has no water to distribute.")
             self.outage_duration += 1
             return
 
-        # ── build list of healthy downstream agents ────────────────────
+        # build list of healthy downstream agents
         downstream_edges   = self.model.graph.out_edges(self.custom_id)
         downstream_agents  = [
             self.model.all_agents[e[1]]
@@ -1551,11 +1787,11 @@ class TransportWater(PowerDebugMixin,FunctionalityAgent):
             self.outage_duration += 1
             return
 
-        # ── demand picture ─────────────────────────────────────────────
+        # demand picture
         total_demand  = sum(getattr(a, "water_demand", 0) for a in downstream_agents)
         buffer        = self.incoming_water           # local copy
 
-        # ── case 1: enough to satisfy everyone ─────────────────────────
+        # case 1: enough to satisfy everyone
         if buffer >= total_demand:
             for a in downstream_agents:
                 need       = getattr(a, "water_demand", 0)
@@ -1566,7 +1802,7 @@ class TransportWater(PowerDebugMixin,FunctionalityAgent):
             # excess (if any) stays in pipe
             self.incoming_water  = buffer
 
-        # ── case 2: shortage – choose allocation strategy ──────────────
+        # case 2: shortage – choose allocation strategy
         else:
             if ALLOCATION_METHOD == "proportional":
                 for a in downstream_agents:
@@ -1577,7 +1813,9 @@ class TransportWater(PowerDebugMixin,FunctionalityAgent):
                     print(f"Pipeline '{self.custom_id}' delivered {delivered} (proportional) to '{a.custom_id}'.")
 
             elif ALLOCATION_METHOD == "greedy":
-                for a in downstream_agents:
+                for a in sorted(downstream_agents,
+                                key=lambda a: getattr(a, "water_demand", 0),
+                                reverse=True):
                     need       = getattr(a, "water_demand", 0)
                     take       = min(need, buffer)
                     delivered  = a.receive_water(take)
@@ -1614,7 +1852,7 @@ class TransportWater(PowerDebugMixin,FunctionalityAgent):
 
             self.incoming_water = buffer      # could be zero or remainder
 
-        # ── outage-duration update (exactly ONE place) ─────────────────
+        # outage-duration update (exactly ONE place)
         if delivered_any:
             self.outage_duration = 0
         else:
@@ -1622,7 +1860,7 @@ class TransportWater(PowerDebugMixin,FunctionalityAgent):
 
         self.incoming_water = max(0, self.incoming_water)
 
-        # ── bookkeeping / debug printout ───────────────────────────────
+        # bookkeeping / debug printout
         self._auto_log()
 
 
@@ -1645,12 +1883,12 @@ class TransportWater(PowerDebugMixin,FunctionalityAgent):
             return self.water_demand
         self._last_seen_tick = tick
 
-        # ── if THIS pipe can’t pass water → demand is zero
+        # -- if THIS pipe can’t pass water -> demand is zero
         if (not self.operational) or (not self.valve_open):
             self.water_demand = 0
             return 0
 
-        # ── collect every *reachable* child -----------------------------
+        # -- collect every *reachable* child 
         reachable = []
         for _, v in self.model.graph.out_edges(self.custom_id):
             child = self.model.all_agents[v]
@@ -1664,7 +1902,7 @@ class TransportWater(PowerDebugMixin,FunctionalityAgent):
 
             reachable.append(child)
 
-        # ── recurse -----------------------------------------------------
+        # -- recurse
         if reachable:                               # interior pipe / pump
             self.water_demand = sum(
                 (getattr(c, "aggregate_demand", lambda: getattr(c, "water_demand", 0))())
@@ -1703,7 +1941,7 @@ class PassWater(TransportWater):
         self.water_demand  = 0 #self.capacity          # Undo
         #print("Pipeline_Capacity",self.water_demand)
 
-    # ------------------------------------------------------------------ fixed
+    #- fixed
     def receive_water(self, amount):
         """
         Buffer the incoming flow so the inherited transport_w() can forward it.
@@ -1715,23 +1953,26 @@ class PassWater(TransportWater):
         #print("ACCEPTED", accepted)
         self.incoming_water += accepted          # <-- critical line
         return accepted
-    # ------------------------------------------------------------------------
+    #-
 
     # keep the old hook; just log, do NOT call transport_w() a 2nd time
     # def passwater(self):
     #     self._auto_log()
 
-class PumpWater( PowerDebugMixin,FunctionalityAgent,):
+class PumpWater( InfraDebug,FunctionalityAgent,):
     def __init__(self, model, properties):
         super().__init__(model, properties)
         self.custom_id = properties["node_id"]
-        self.capacity = 60 #properties.get("Capacity", 60)#800
-        self.water_input = 0
+        # Read pump throughput capacity from GraphML (Pipeline_Capacity=60 for all pumps)
+        self.capacity     = float(properties.get("Pipeline_Capacity", 60))
+        self.water_input  = 0
         self.available_power = 0
         loc_str = properties.get("location", "0,0")
         self.location = tuple(map(float, loc_str.split(",")))
         self.repair_crew_assigned = False
-        self.water_demand = 150 #can change #should be tween 0 and 60
+        # Initial water_demand matches pump capacity — aggregate_demand() will
+        # overwrite this with the real downstream demand after the first tick
+        self.water_demand = self.capacity
         self.outage_duration  = 0
 
 
@@ -1773,7 +2014,7 @@ class PumpWater( PowerDebugMixin,FunctionalityAgent,):
             print(f"Pump '{self.custom_id}' is not operational.")
             self.water_input       = 0
             self.available_power   = 0
-            # ── Clear any leftover water in downstream TransportWater buffers:
+            # -- Clear any leftover water in downstream TransportWater buffers:
             for _, pipe_id in self.model.graph.out_edges(self.custom_id):
                 pipe = self.model.all_agents[pipe_id]
                 if isinstance(pipe, TransportWater):
@@ -1804,7 +2045,7 @@ class PumpWater( PowerDebugMixin,FunctionalityAgent,):
 
             self.available_power  = 0
             self.water_input      = 0
-            self.outage_duration += 1          # ← outage tick
+            self.outage_duration += 1          #  outage tick
             return
         else:
             self.outage_duration  = 0          # service OK
@@ -1846,13 +2087,16 @@ class PumpWater( PowerDebugMixin,FunctionalityAgent,):
                                 for ch in children)
         return self.water_demand
 
-class StoreWater( PowerDebugMixin,FunctionalityAgent):
+class StoreWater( InfraDebug,FunctionalityAgent):
     def __init__(self, model, properties):
         super().__init__(model, properties)
         self.custom_id = properties["node_id"]
-        self.capacity = 450 #properties.get("Storage_Capacity", 250)
-        self.water_level = 250 #properties.get("Initial_Water_Level", 100)
-        #self.water_level = 0
+        # Read tank capacity from GraphML — each tank is different
+        # (WaterStorageTank1=1000, WaterStorageTank2=1000, WaterStorageTank3=750)
+        self.capacity    = float(properties.get("Storage_Capacity", 1000))
+        # Start every tank at 50% full so initial level scales with tank size
+        # rather than being a flat number that means different things per tank
+        self.water_level = 0.5 * self.capacity
         loc_str = properties.get("location", "0,0")
         self.location = tuple(map(float, loc_str.split(",")))
         self.repair_crew_assigned = False
@@ -1869,7 +2113,7 @@ class StoreWater( PowerDebugMixin,FunctionalityAgent):
             return 0
         inflow = min(max(0,self.capacity - self.water_level), amount)
         self.water_level += inflow
-        self.water_demand  = self.capacity - self.water_level   # ← NEW
+        self.water_demand  = self.capacity - self.water_level   
 
         print(f"{self.custom_id} received {inflow} units of water. Current level: {self.water_level}")
         return inflow
@@ -1888,7 +2132,7 @@ class StoreWater( PowerDebugMixin,FunctionalityAgent):
             return 0
         outflow = min(self.water_level, amount)
         self.water_level -= outflow
-        self.water_demand  = self.capacity - self.water_level   # ← NEW
+        self.water_demand  = self.capacity - self.water_level   
 
         return outflow
 
@@ -1914,6 +2158,7 @@ class StoreWater( PowerDebugMixin,FunctionalityAgent):
         downstream_edges = self.model.graph.out_edges(self.custom_id)
         downstream_agents = [self.model.all_agents[edge[1]] for edge in downstream_edges]
 
+        delivered = 0  # track last delivery; 0 if no agents received water
         for agent in downstream_agents:
             if agent.operational and hasattr(agent, 'receive_water'):
                 demand = getattr(agent, 'water_demand', 10)
@@ -1923,7 +2168,7 @@ class StoreWater( PowerDebugMixin,FunctionalityAgent):
                 if self.water_level <= 0:
                     break
 
-        served = delivered > 0         #self.water_level > 0
+        served = delivered > 0
 
         if served:
             self.outage_duration = 0           # reset when tank not empty
@@ -1940,7 +2185,7 @@ class StochasticDemand:
         sigma = self.model.noise * base
         return max(0, random.gauss(base, sigma))
 
-class ConsumePower(StochasticDemand,PowerDebugMixin,FunctionalityAgent):
+class ConsumePower(StochasticDemand,InfraDebug,FunctionalityAgent):
     """
     Consumes power if power is available and ConsumeVehicle has enough vehicles.
     Power demand is met from upstream transport power agents (e.g., powerlines).
@@ -1965,8 +2210,14 @@ class ConsumePower(StochasticDemand,PowerDebugMixin,FunctionalityAgent):
 
 
     def collect_power_demand(self):
-        self.power_demand = self._draw_demand(self.power_nominal_load)
-        # print(f"{self.custom_id} demands {self.power_demand:.1f}")
+        # Guard: only draw a new random demand once per tick.
+        # If called multiple times in the same tick (e.g. by DistributePower
+        # then PassPower), return the cached value so all upstream nodes see
+        # the same demand figure.
+        current_tick = self.model.schedule.time
+        if not hasattr(self, "_demand_tick") or self._demand_tick != current_tick:
+            self.power_demand = self._draw_demand(self.power_nominal_load)
+            self._demand_tick = current_tick
         return self.power_demand
 
     def check_vehicle_availability(self):
@@ -1987,7 +2238,7 @@ class ConsumePower(StochasticDemand,PowerDebugMixin,FunctionalityAgent):
         super().update()
         # 1) Skip vehicle availability check if resource name contains "WaterTreatmentPlant" or "Pump"
         if "WaterTreatmentPlant" in self.resource or "Pump" in self.resource:
-            print("Yes oh")
+            #print("Yes--wtm or pump")
             print(f"{self.custom_id} skipping vehicle availability check due to resource type.")
             self.operational = True  # Assume operational since no vehicle dependency for these resources
         else:
@@ -2043,7 +2294,7 @@ class ConsumePower(StochasticDemand,PowerDebugMixin,FunctionalityAgent):
         self.outage_duration = 0 if served else self.outage_duration + 1
         self._auto_log()
 
-class ConsumeWater(StochasticDemand,PowerDebugMixin,FunctionalityAgent):
+class ConsumeWater(StochasticDemand,InfraDebug,FunctionalityAgent):
     """
     Consumes water if water is available and ConsumeVehicle has enough vehicles.
     Water demand is met from upstream transport water agents (e.g., waterlines).
@@ -2100,7 +2351,7 @@ class ConsumeWater(StochasticDemand,PowerDebugMixin,FunctionalityAgent):
         super().update()
         # 1) Check if ConsumeVehicle has enough vehicles (i.e., dependency check)
         vehicle_available = self.check_vehicle_availability()
-        print("Vehicle_Available", vehicle_available)
+        #print("Vehicle_Available", vehicle_available)
 
         if not vehicle_available:
             print(f"{self.custom_id} cannot operate, as ConsumeVehicle does not have enough vehicles.")
@@ -2117,7 +2368,7 @@ class ConsumeWater(StochasticDemand,PowerDebugMixin,FunctionalityAgent):
         self.available_water = self.water_received #self.available_water += self.water_received
         print(f"{self.custom_id} received water: {self.water_received}")
 
-        # ─── OUTAGE COUNTER ───────────────────
+        # OUTAGE COUNTER
         if self.available_water > 0:
             self.water_outage = 0              # service restored
         else:
@@ -2133,7 +2384,7 @@ class ConsumeWater(StochasticDemand,PowerDebugMixin,FunctionalityAgent):
         self.water_received = 0
         self._auto_log()
 
-# |-----Transportation Infrastructure -----|
+# |Transportation Infrastructure |
 class EnableService(FunctionalityAgent):
     """
     Checks for power and water availability from upstream nodes,
@@ -2178,7 +2429,7 @@ class EnableService(FunctionalityAgent):
         water_eff = min(water_efficiencies) if water_efficiencies else 0
 
         print(f"\n [EnableService {self.custom_id}] Checking thresholds:")
-        print(f"   ↳ Power Efficiency: {power_eff}, Water Efficiency: {water_eff}")
+        print(f"Power Efficiency: {power_eff}, Water Efficiency: {water_eff}")
 
         # Evaluate thresholds (both must meet the same level)
         if power_eff >= self.activation_high and water_eff >= self.activation_high:
@@ -2201,7 +2452,7 @@ class EnableService(FunctionalityAgent):
 
 
         was_enabled = self.enabled      # remember previous state
-        # threshold logic … sets self.enabled
+        # threshold logic ... sets self.enabled
         if self.enabled:
             self.outage_duration = 0
         else:
@@ -2246,7 +2497,7 @@ class ConsumeVehicle(FunctionalityAgent):
         self.received_vehicles = 0            # reset per tick
         q = self.model.node_vehicle_queues    # short-hand
 
-        # --- pull from every upstream road once ------------------------
+        # --- pull from every upstream road once 
         for pred_id in self.model.graph.predecessors(self.custom_id):
             pred = self.model.all_agents.get(pred_id)
             if not isinstance(pred, TransportVehicle):
@@ -2259,24 +2510,24 @@ class ConsumeVehicle(FunctionalityAgent):
             if take == 0:
                 continue
 
-            # 1️⃣ remove from the road segment
+            # 1) remove from the road segment
             pred.vehicle_output   -= take
             pred.current_vehicles -= take
             q[pred_id]            = q.get(pred_id, 0) - take   # debit once
 
-            # 2️⃣ remember how many we took this tick
+            # 2) remember how many we took this tick
             self.received_vehicles += take
-            print(f"   pulled {take} from TV {pred_id}")
+            #print(f"pulled {take} from TV {pred_id}")
 
             if self.received_vehicles >= self.max_intake_per_step:
                 break
-        # ---------------------------------------------------------------
+        
 
-        # --- credit the generator exactly once -------------------------
+        # --- credit the generator exactly once -
         if self.received_vehicles:
             q[self.generator_id] = q.get(self.generator_id, 0) + self.received_vehicles
-            print(f"   returned {self.received_vehicles} to generator {self.generator_id}")
-        # ---------------------------------------------------------------
+            #print(f"   returned {self.received_vehicles} to generator {self.generator_id}")
+        #---
 
         self.operational = True   # consumer never “fails” on its own
         print(f"[ConsumeVehicle {self.custom_id}] done (received={self.received_vehicles})")
@@ -2378,7 +2629,7 @@ class TransportVehicle(FunctionalityAgent):
         """
         tick = self.model.schedule.time
 
-        # first visit this tick → only expose what we already hold
+        # first visit this tick -> only expose what we already hold
         if getattr(self, "_last_tick", -1) != tick:
             self._last_tick = tick
             self.vehicle_output = self.current_vehicles
@@ -2392,7 +2643,7 @@ class TransportVehicle(FunctionalityAgent):
         preds = list(self.model.graph.predecessors(self.custom_id))
         for pid in preds:
 
-            # ✨ NEW – skip restricted or blocked roads
+            #   skip restricted or blocked roads
             edge_data = self.model.graph.edges[pid, self.custom_id]
             if not self.model.edge_is_driveable_by_public(edge_data):
                 continue
@@ -2412,7 +2663,7 @@ class TransportVehicle(FunctionalityAgent):
                 agent.vehicle_output -= moved
                 incoming_vehicles += moved
 
-                # ─── keep the global vehicle total balanced ───
+                # keep the global vehicle total balanced
                 q = self.model.node_vehicle_queues
                 q[agent.custom_id] = q.get(agent.custom_id, 0) - moved   # take from source
                 q[self.custom_id]  = q.get(self.custom_id, 0) + moved    # give to self
@@ -2474,9 +2725,9 @@ class DirectTraffic(FunctionalityAgent):
 
 
 
-    # ────────────────────────────────────────────────────────────────
+    # ---
     # HELPER FUNCTION – does one thing: fill `self.number_in_queue`
-    # ----------------------------------------------------------------
+    #
     def _pull_from_upstream(self):
         """
         Move vehicles from every upstream TransportVehicle into this
@@ -2510,7 +2761,7 @@ class DirectTraffic(FunctionalityAgent):
     def direct(self):
         tick = self.model.schedule.time
 
-        # ── pull from upstream once per tick ──────────────────────────────
+        # pull from upstream once per tick
         if getattr(self, "_last_tick", -1) != tick:
             self._last_tick = tick
             self._pull_from_upstream()        # <─ moved into its own helper
@@ -2518,7 +2769,7 @@ class DirectTraffic(FunctionalityAgent):
         if self.number_in_queue == 0:
             return
 
-        # ── build candidate list (no U-turn) ─────────────────────────────
+        # build candidate list (no U-turn)
         edges        = list(self.model.graph.out_edges(self.custom_id))
         last_edge_in = getattr(self, "_last_edge_in", None)
 
@@ -2544,7 +2795,7 @@ class DirectTraffic(FunctionalityAgent):
         if not candidates:
             return
 
-        # ── multinomial fan-out respecting routing_capacity ──────────────
+        # multinomial fan-out respecting routing_capacity
         send_total = int(min(self.number_in_queue, int(self.routing_capacity)))
         weights    = np.array(capacity_left) / sum(capacity_left)
         split      = np.random.multinomial(send_total, weights)
@@ -2615,7 +2866,7 @@ class RepairTask(FunctionalityAgent):
 
 #TODO:Failure occurs on the roads, ie damages. Roads physial status is damaged and it becomes unoperational
 
-# -------- graph_scheduler.py ---------------------------------------------
+# -- graph_scheduler.py ---
 
 
 def _is_edge(agent):
@@ -2642,7 +2893,7 @@ def _run(agent):
             fn()
 
 class GraphDrivenScheduler(BaseScheduler):
-    """Edges → Nodes → Edges inside every SCC; DAG order between SCCs."""
+    """Edges -> Nodes -> Edges inside every SCC; DAG order between SCCs."""
     def __init__(self, model):
         super().__init__(model)
 
@@ -2650,7 +2901,7 @@ class GraphDrivenScheduler(BaseScheduler):
         G = self.model.graph
         condense = nx.algorithms.components.condensation
 
-        # -------- 1 ▸ SCC condensation (version-agnostic) -----------------
+        # -- 1  SCC condensation (version-agnostic) 
         sig = inspect.signature(condense)
         if "return_mapping" in sig.parameters:            # NetworkX ≥ 3.0
             C, cmap = condense(G, return_mapping=True)
@@ -2661,7 +2912,7 @@ class GraphDrivenScheduler(BaseScheduler):
             C    = condense(G, sccs)
             cmap = {v: i for i, comp in enumerate(sccs) for v in comp}
 
-        # -------- 2 ▸ topological sweep over SCCs -------------------------
+        # -- 2  topological sweep over SCCs -
         for comp in nx.topological_sort(C):
             members = [uid for uid, cid in cmap.items() if cid == comp]
             edges   = [uid for uid in members if _is_edge(self.model.all_agents[uid])]
@@ -2686,27 +2937,45 @@ class GraphDrivenScheduler(BaseScheduler):
         self.steps += 1
         self.time  += 1
 
-# ─── central lookup:   resource-type → list of fields to flip on failure
+def priority_score(agent, rule=None, alpha=None, beta=None):
+    """Return a scalar score used to rank downstream water agents."""
+    rule  = rule  or PRIORITY_RULE_WATER
+    alpha = alpha if alpha is not None else ALPHA_WATER
+    beta  = beta  if beta is not None else BETA_WATER
+
+    svs  = getattr(agent, "SVS", 0.0)
+    crit = getattr(agent, "criticality", 0.0)
+
+    if rule == "svs":          return svs
+    if rule == "criticality":  return crit
+    if rule == "weighted":     return alpha * svs + beta * crit
+    raise ValueError(
+        "PRIORITY_RULE_WATER must be 'svs', 'criticality', or 'weighted'"
+    )
+
+
+
+# -- central lookup:   resource-type -> list of fields to flip on failure
 SHUTDOWN = {
     "power":   ["switch", "line_open"],    # PowerLine / PassPower
     "water":   ["valve_open", "pipe_open"],# WaterPipeline / PassWater
     "vehicle": ["road_open", "blocked"],   # RoadLink / PassVehicle
 }
 
-#from mesa.time import StagedActivation
-#from graph_scheduler import GraphDrivenScheduler
 class NetworkModel(Model):
-    def __init__(self, network_file, stochastic_demand:bool=STOCHASTIC_DEMAND, noise: float=NOISE,priority_policy=REPAIR_POLICY):
+    def __init__(self, network_file, stochastic_demand:bool=STOCHASTIC_DEMAND, noise: float=NOISE, stochastic_supply:bool=STOCHASTIC_SUPPLY, generator_noise:float=GENERATOR_NOISE, priority_policy=REPAIR_POLICY):
         super().__init__()
         self.stochastic_demand = stochastic_demand
-        self.noise          = noise
+        self.noise             = noise
+        self.stochastic_supply = stochastic_supply
+        self.generator_noise   = generator_noise
         self.global_vehicle_count =  GLOBAL_VEHICLE_COUNT #1200  # Example user-defined vehicle count
         self.node_vehicle_queues = {}  # Dictionary to store vehicle counts per node
         self.vehicle_pipeline = {}
         self.vehicles_initialized = False  # Flag to prevent re-initialization
         self.edge_traffic_count={}
         self.total_outage_times = []
-        # ---- custom metric accumulators --------------------------
+        # ---- custom metric accumulators --
         self.metrics = {
             "crew_travel_ticks"     : 0,    # total over the whole run
             "crit_weighted_outage"  : 0.0,
@@ -2714,12 +2983,151 @@ class NetworkModel(Model):
         }
         self.schedule = GraphDrivenScheduler(self)
         self.graph = nx.read_graphml(network_file)
-        self.assets_by_resource = {}   # functionality nodes (transformer, pump…)
+        self.assets_by_resource = {}   # functionality nodes (transformer, pump...)
         self.tasks_by_resource  = {}   # RepairTask nodes only
 
         self.all_agents = {}
         self.resources ={}
         self.create_agents()
+
+
+        # Propagate SVS and Criticality to RepairTask nodes
+        #
+        # RepairTask nodes carry SVS=0.0 in the GraphML.  Without this block
+        # the RepairManager sees SVS=0 for every task and falls back to pure
+        # distance ordering, making S1/S2/S3 produce identical results.
+        #
+        # Three-step process generalised for ANY resource type:
+        #
+        # Step 1 — Build a community reference map {community_id: (svs, crit)}
+        # from type="Consumer" nodes (buildings: hospitals, schools, residential,
+        # commercial).  These carry true, unmodified community SVS values.
+        # Infrastructure nodes (Pump, Transformer, etc.) are excluded because
+        # their SVS reflects downstream power-flow propagation, not community
+        # social vulnerability.
+        #
+        # Step 2 — Community-flag path: if any associated agent has a
+        # Community_1/2/3 flag, map directly to Step 1's reference values.
+        # This handles community-tagged components (pumps, etc.) correctly.
+        #
+        # Step 3 — BFS path: for components with no community flag (transformers,
+        # storage tanks, generator, WTP ...), walk downstream through the
+        # hetero-functional graph to find which Consumer nodes are reachable.
+        # The max SVS/Criticality across those community consumers is assigned
+        # to the repair task.  Community-specific transformers naturally get
+        # their one community's values; shared backbone components (SubStation,
+        # Generator) get the highest value among all communities they serve.
+        #
+        # This ensures that, for example:
+        #   Transformer1 (serves C1 only)  -> SVS=0.2, Crit=1.0
+        #   Transformer2 (serves C2 only)  -> SVS=0.3, Crit=0.46
+        #   Transformer3 (serves C3 only)  -> SVS=0.7, Crit=1.0
+        #   SubStation1  (serves all)      -> SVS=0.7, Crit=1.0  (max)
+        #   Generator1   (serves all)      -> SVS=0.7, Crit=1.0  (max)
+        #
+        # Because this runs once at model initialisation, ALL failure paths
+        # (event-driven and stochastic) benefit automatically.
+
+        _POWER_WATER_FUNCS = {
+            "GeneratePower", "DistributePower", "TransportPower",
+            "PassPower",     "ConsumePower",
+            "TreatWater",    "PumpWater",       "TransportWater",
+            "StoreWater",    "PassWater",        "ConsumeWater",
+        }
+
+        # Step 1 — community reference map from building Consumer nodes
+        _comm_svs  = {}
+        _comm_crit = {}
+        for _agent in self.all_agents.values():
+            if getattr(_agent, "type", "") != "Consumer":
+                continue
+            _svs  = float(getattr(_agent, "svs",         0.0) or 0.0)
+            _crit = float(getattr(_agent, "criticality", 0.0) or 0.0)
+            for _ci, _flag in [(1, "community_1"), (2, "community_2"),
+                               (3, "community_3")]:
+                if str(getattr(_agent, _flag, False)).lower() in ("true", "1"):
+                    _comm_svs[_ci]  = max(_comm_svs.get(_ci,  0.0), _svs)
+                    _comm_crit[_ci] = max(_comm_crit.get(_ci, 0.0), _crit)
+
+        def _bfs_community_svs(start_node_ids):
+            """
+            Walk downstream from start_node_ids through power/water edges.
+            Returns (max_svs, max_crit) across all reachable community Consumer
+            nodes, using the Step-1 community reference map for SVS lookup.
+            """
+            visited = set()
+            queue   = deque(start_node_ids)
+            best_svs = best_crit = 0.0
+            while queue:
+                cur = queue.popleft()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                node_data = self.graph.nodes.get(cur, {})
+                if node_data.get("type") == "Consumer":
+                    for _ci, _flag in [(1, "Community_1"), (2, "Community_2"),
+                                       (3, "Community_3")]:
+                        if str(node_data.get(_flag, False)).lower() in ("true", "1"):
+                            best_svs  = max(best_svs,  _comm_svs.get(_ci,  0.0))
+                            best_crit = max(best_crit, _comm_crit.get(_ci, 0.0))
+                for _, nbr in self.graph.out_edges(cur):
+                    if (self.graph.nodes.get(nbr, {}).get("Functionality")
+                            in _POWER_WATER_FUNCS):
+                        queue.append(nbr)
+            return best_svs, best_crit
+
+        # Steps 2 & 3 — assign SVS/Criticality to each RepairTask
+        for _resource, _task in self.tasks_by_resource.items():
+
+            # Collect all non-task agents sharing this resource
+            _peer_agents = [
+                _a for _a in self.all_agents.values()
+                if not isinstance(_a, RepairTask)
+                and getattr(_a, "resource", None) == _resource
+            ]
+
+            # Step 2 — community-flag path
+            _primary_comm = 0
+            for _a in _peer_agents:
+                for _ci, _flag in [(1, "community_1"), (2, "community_2"),
+                                   (3, "community_3")]:
+                    if str(getattr(_a, _flag, False)).lower() in ("true", "1"):
+                        _primary_comm = _ci
+                        break
+                if _primary_comm:
+                    break
+
+            if _primary_comm and _primary_comm in _comm_svs:
+                _task.svs         = _comm_svs[_primary_comm]
+                _task.criticality = _comm_crit[_primary_comm]
+                continue   # done for this task
+
+            # Step 3 — BFS downstream through the hetero-functional graph
+            _start_ids = [_a.custom_id for _a in _peer_agents]
+            if _start_ids:
+                _bsvs, _bcrit = _bfs_community_svs(_start_ids)
+                if _bsvs > 0.0 or _bcrit > 0.0:
+                    _task.svs         = _bsvs
+                    _task.criticality = _bcrit
+                    continue
+
+            # Final fallback — shared backbone with no downstream community link
+            _task.svs         = max(
+                (float(getattr(_a, "svs",         0.0) or 0.0) for _a in _peer_agents),
+                default=0.0,
+            )
+            _task.criticality = max(
+                (float(getattr(_a, "criticality", 0.0) or 0.0) for _a in _peer_agents),
+                default=0.0,
+            )
+
+        # DEBUG: confirm propagation results
+        print("\n[DEBUG] RepairTask SVS/Criticality after propagation:")
+        for _r, _t in sorted(self.tasks_by_resource.items()):
+            print(f"  {_r:<35} SVS={getattr(_t,'svs','MISSING')}  "
+                  f"Crit={getattr(_t,'criticality','MISSING')}")
+        print()
+
         self.initialize_global_vehicles()
         self.priority_policy = priority_policy
         self.temporarily_closed_switches = set()
@@ -2753,147 +3161,211 @@ class NetworkModel(Model):
             self.repair_crews.append(crew)
 
         # DEBUG: confirm the crews are inside the scheduler
-        dbg(f"CREWS IN SCHEDULE → {[a.custom_id for a in self.schedule.agents if isinstance(a, RepairCrew)]}")
+        dbg(f"CREWS IN SCHEDULE -> {[a.custom_id for a in self.schedule.agents if isinstance(a, RepairCrew)]}")
 
 
-                # ── helpers used by several metrics ───────────────────────────────────────────
+
+        # helpers used by several reporters
         def _all(a_cls):
             return (ag for ag in self.schedule.agents if isinstance(ag, a_cls))
 
         def _safe_ratio(num, den):
-            return 0 if den == 0 else num / den
+            return 0.0 if den == 0 else num / den
 
+        # discover communities and building types from the loaded graph
+        # This makes every reporter adapt automatically when the GraphML changes.
+        self._communities = sorted({
+            int(d.get("primary_community", 0))
+            for _, d in self.graph.nodes(data=True)
+            if d.get("primary_community") not in (None, "", 0, "0")
+        })
 
+        # Building types are inferred from the resource names on ConsumePower nodes.
+        # We extract the alpha prefix before the trailing digit(s), e.g.
+        # "Hospital1" -> "Hospital", "ResidentialBuilding3" -> "ResidentialBuilding".
+        import re as _re
+        self._building_types = sorted({
+            _re.sub(r"\d+$", "", ag.resource)
+            for ag in self.schedule.agents
+            if isinstance(ag, ConsumePower) and ag.resource
+        })
 
         self.datacollector = DataCollector(
-        model_reporters = {
-            # -------------- your original ----------------
-            "FailedComponents"        : self.get_failed_components_count,
-            "UnservedPowerDemand"     : self.calculate_unserved_power_demand,
-            "TotalPowerDemand"        : self.calculate_total_power_demand,
-            "UnservedWaterDemand"     : self.calculate_unserved_water_demand,
-            "TotalWaterDemand"        : self.calculate_total_water_demand,
-            "AvgServiceScore"         : lambda m: np.mean([
-                                          ag.service_score for ag in _all(EnableService)
-                                      ]),
-            "EnabledServiceRatio"     : lambda m: np.mean([
-                                          ag.enabled for ag in _all(EnableService)
-                                      ]),
-            "QoL_ResidentialScore"    : lambda m: np.mean([
-                                          ag.service_score
-                                          for ag in _all(EnableService)
-                                          if "Residential" in getattr(ag, "resource", "")
-                                      ]),
-            "AvgResidentialOutage"    : lambda m: np.mean([
-                                          getattr(ag, "outage_duration", 0)
-                                          for ag in _all(EnableService)
-                                          if "Residential" in getattr(ag, "resource", "")
-                                      ]),
-
-            # -------------- NEW demand↔supply health ----------------
-            "TotalPowerServed"        : lambda m: sum(
-                                          ag.available_power for ag in _all(ConsumePower)),
-            "UnservedPowerPct"        : lambda m: _safe_ratio(
-                                          m.calculate_unserved_power_demand(),
-                                          m.calculate_total_power_demand()),
-            "TotalWaterServed"        : lambda m: sum(
-                                          ag.available_water for ag in _all(ConsumeWater)),
-            "UnservedWaterPct"        : lambda m: _safe_ratio(
-                                          m.calculate_unserved_water_demand(),
-                                          m.calculate_total_water_demand()),
-
-            # -------------- NEW repair-crew workload ----------------
-            "OpenRepairTasks"         : lambda m: len(m.repair_manager.failed_agents),
-            "CrewIdleRatio"           : lambda m: _safe_ratio(
-                                          sum(c.state == "idle" for c in m.repair_crews),
-                                          len(m.repair_crews)),
-
-            # -------------- NEW vehicle flow sanity ----------------
-            "VehiclesOnEdges": lambda m: sum(ag.current_vehicles for ag in m.schedule.agents if isinstance(ag, TransportVehicle)   # adjust class names
-                                    ),
-
-
-            # -------------- NEW functionality impact ----------------
-            "NonOperationalAssets"    : lambda m: sum(
-                                          not ag.operational for ag in _all(FunctionalityAgent)),
-
-            # -------------- NEW outage by consumer type -------------
-
-            # average outage duration *for each label* you care about
-            "AvgOutage_Residential"   : lambda m: np.mean([
-                                          getattr(ag, "outage_duration", 0)
-                                          for ag in _all(EnableService)
-                                          if "Residential" in getattr(ag, "resource", "")
-                                      ]),
-            "AvgOutage_Commercial"    : lambda m: np.mean([
-                                          getattr(ag, "outage_duration", 0)
-                                          for ag in _all(EnableService)
-                                          if "Commercial" in getattr(ag, "resource", "")
-                                      ]),
-
-            "AvgServiceOutage" : lambda m: np.mean([
-                        ag.outage_duration for ag in _all(EnableService)
-                    ]),
-            "AvgPowerOutage"   : lambda m: np.mean([
-                                    ag.power_outage for ag in _all(ConsumePower)
-                                ]),
-            "AvgWaterOutage"   : lambda m: np.mean([
-                                    ag.water_outage for ag in _all(ConsumeWater)
-                                ]),
-            "CrewTravelTicks"       : lambda m: m.metrics["crew_travel_ticks"],
-            "CritWeightedOutage"    : lambda m: m.metrics["crit_weighted_outage"],
-            "SVSWeightedOutage"     : lambda m: m.metrics["svs_weighted_outage"],
-        },
-
-        # -------------------------------------------------------------------------
-        agent_reporters = {
-            # keep the ones you already had
-            "AgentName"        : lambda a: a.custom_id,
-            "PhysicalStatus"      : lambda a: getattr(a, "physical_status", None)
-                                  if isinstance(a, FunctionalityAgent) else None,
-            "Operational"         : lambda a: getattr(a, "operational", None)
-                                  if isinstance(a, FunctionalityAgent) else None,
-            "OutageDuration"      : lambda a: getattr(a, "outage_duration", None)
-                                  if isinstance(a, FunctionalityAgent) else None,
-
-            # ---------- NEW per-consumer received volumes ------------
-            "PowerDemand"  : lambda a: a.power_demand if isinstance(a, ConsumePower) else None,
-            "WaterDemand"  : lambda a: a.water_demand if isinstance(a, ConsumeWater) else None,
-            "PowerReceived"       : lambda a: a.available_power
-                                  if isinstance(a, ConsumePower) else None,
-            "WaterReceived"       : lambda a: a.available_water
-                                  if isinstance(a, ConsumeWater) else None,
-
-            # service-level outage
-            "ServiceOutage" : lambda a: getattr(a, "outage_duration", None)
-                              if isinstance(a, EnableService) else None,
-            # resource-level
-            "PowerOutage"   : lambda a: getattr(a, "power_outage", None)
-                              if isinstance(a, ConsumePower)  else None,
-            "WaterOutage"   : lambda a: getattr(a, "water_outage", None)
-                              if isinstance(a, ConsumeWater)  else None,
+            model_reporters=self._build_model_reporters(_safe_ratio),
+            agent_reporters=self._build_agent_reporters(),
+        )
 
 
 
+
+
+    def _build_model_reporters(self, _safe_ratio) -> dict:
+        """Build model-level DataCollector reporters dynamically.
+
+        Community and building-type reporters are generated from whatever
+        ``primary_community`` values and resource-name prefixes exist in the
+        loaded graph, so no code change is needed when the network changes.
+        """
+        reporters = {
+            # core system metrics
+            "FailedComponents"     : self.get_failed_components_count,
+            "UnservedPowerDemand"  : self.calculate_unserved_power_demand,
+            "TotalPowerDemand"     : self.calculate_total_power_demand,
+            "UnservedWaterDemand"  : self.calculate_unserved_water_demand,
+            "TotalWaterDemand"     : self.calculate_total_water_demand,
+            "AvgServiceScore"      : lambda m: (
+                float(np.mean([ag.service_score
+                               for ag in m.schedule.agents
+                               if isinstance(ag, EnableService)]))
+                if any(isinstance(ag, EnableService) for ag in m.schedule.agents)
+                else 0.0
+            ),
+            "EnabledServiceRatio"  : lambda m: (
+                float(np.mean([ag.enabled
+                               for ag in m.schedule.agents
+                               if isinstance(ag, EnableService)]))
+                if any(isinstance(ag, EnableService) for ag in m.schedule.agents)
+                else 0.0
+            ),
+            "TotalPowerServed"     : lambda m: sum(
+                ag.available_power
+                for ag in m.schedule.agents if isinstance(ag, ConsumePower)),
+            "UnservedPowerPct"     : lambda m: _safe_ratio(
+                m.calculate_unserved_power_demand(),
+                m.calculate_total_power_demand()),
+            "TotalWaterServed"     : lambda m: sum(
+                ag.available_water
+                for ag in m.schedule.agents if isinstance(ag, ConsumeWater)),
+            "UnservedWaterPct"     : lambda m: _safe_ratio(
+                m.calculate_unserved_water_demand(),
+                m.calculate_total_water_demand()),
+            "OpenRepairTasks"      : lambda m: len(m.repair_manager.failed_agents),
+            "CrewIdleRatio"        : lambda m: _safe_ratio(
+                sum(c.state == "idle" for c in m.repair_crews),
+                len(m.repair_crews)),
+            "VehiclesOnEdges"      : lambda m: sum(
+                ag.current_vehicles
+                for ag in m.schedule.agents
+                if isinstance(ag, TransportVehicle)),
+            "NonOperationalAssets" : lambda m: sum(
+                not ag.operational
+                for ag in m.schedule.agents
+                if isinstance(ag, FunctionalityAgent)),
+            "AvgServiceOutage"     : lambda m: (
+                float(np.mean([ag.outage_duration
+                               for ag in m.schedule.agents
+                               if isinstance(ag, EnableService)]))
+                if any(isinstance(ag, EnableService) for ag in m.schedule.agents)
+                else 0.0
+            ),
+            "AvgPowerOutage"       : lambda m: (
+                float(np.mean([ag.power_outage
+                               for ag in m.schedule.agents
+                               if isinstance(ag, ConsumePower)]))
+                if any(isinstance(ag, ConsumePower) for ag in m.schedule.agents)
+                else 0.0
+            ),
+            "AvgWaterOutage"       : lambda m: (
+                float(np.mean([ag.water_outage
+                               for ag in m.schedule.agents
+                               if isinstance(ag, ConsumeWater)]))
+                if any(isinstance(ag, ConsumeWater) for ag in m.schedule.agents)
+                else 0.0
+            ),
+            "CrewTravelTicks"      : lambda m: m.metrics["crew_travel_ticks"],
+            "CritWeightedOutage"   : lambda m: m.metrics["crit_weighted_outage"],
+            "SVSWeightedOutage"    : lambda m: m.metrics["svs_weighted_outage"],
         }
-    )
 
+        # dynamic community-level DNS reporters
+        # One reporter per community found in the graph, e.g. C1, C2, C3, C4...
+        for c in self._communities:
+            key = f"UnservedPowerPct_C{c}"
+            reporters[key] = self._make_community_dns_reporter(c, _safe_ratio)
 
+        # dynamic building-level DNS reporters
+        # One reporter per (building_type, community) combination.
+        for btype in self._building_types:
+            for c in self._communities:
+                key = f"UnservedPowerPct_{btype}_C{c}"
+                reporters[key] = self._make_building_dns_reporter(btype, c, _safe_ratio)
 
-    # def create_agents(self):
-    #     sorted_nodes = sorted(self.graph.nodes(data=True), key=lambda x: x[1].get('index', float('inf')))
-    #     for node, attrs in sorted_nodes:
-    #         print("NODE",node)
-    #         agent_type = attrs.get('type', 'Unknown')
-    #         # Map GraphML types to class names
-    #         class_name = agent_type.replace(' ', '').replace('_', '')
-    #         agent_class = globals().get(class_name, ResourceAgent)
-    #         if agent_class is None:
-    #             print(f"WARNING: Class '{class_name}' not found. Defaulting to ResourceAgent.")
-    #             agent_class = ResourceAgent  # Default to ResourceAgent if class not found
-    #         agent = agent_class(node, self, attrs)
-    #         self.schedule.add(agent)
-    #         self.all_agents[node] = agent
+        return reporters
+
+    def _make_community_dns_reporter(self, community_id: int, _safe_ratio):
+        """Return a callable that computes DNS% for one community.
+
+        Returns ``None`` when no ConsumePower agents belong to this community
+        (i.e. the denominator is zero), so plotting code can distinguish
+        "no nodes of this type" from "fully served" without ambiguity.
+
+        Using a factory function avoids the classic Python closure-in-loop
+        bug where all lambdas would capture the same final loop value.
+        """
+        attr = f"community_{community_id}"
+        def reporter(m, _attr=attr):
+            agents = [ag for ag in m.schedule.agents
+                      if isinstance(ag, ConsumePower) and getattr(ag, _attr, 0)]
+            total_demand = sum(ag.power_demand for ag in agents)
+            if total_demand == 0:
+                return None   # no nodes in this community — omit from plots
+            unserved = sum(max(0.0, ag.power_demand - ag.available_power)
+                           for ag in agents)
+            return unserved / total_demand
+        reporter.__name__ = f"dns_C{community_id}"
+        return reporter
+
+    def _make_building_dns_reporter(self, building_type: str, community_id: int, _safe_ratio):
+        """Return a callable that computes DNS% for one (building_type, community) pair.
+
+        Returns ``None`` when the combination does not exist in the network
+        (e.g. Hospital in Community 2, CommercialBuilding in Community 3).
+        This lets plotting code skip absent combinations rather than drawing
+        a misleading zero bar.
+        """
+        attr = f"community_{community_id}"
+        def reporter(m, _btype=building_type, _attr=attr):
+            agents = [ag for ag in m.schedule.agents
+                      if isinstance(ag, ConsumePower)
+                      and getattr(ag, _attr, 0)
+                      and _btype in ag.resource]
+            total_demand = sum(ag.power_demand for ag in agents)
+            if total_demand == 0:
+                return None   # combination does not exist — omit from plots
+            unserved = sum(max(0.0, ag.power_demand - ag.available_power)
+                           for ag in agents)
+            return unserved / total_demand
+        reporter.__name__ = f"dns_{building_type}_C{community_id}"
+        return reporter
+
+    def _build_agent_reporters(self) -> dict:
+        """Build agent-level DataCollector reporters."""
+        return {
+            "AgentName"      : lambda a: a.custom_id,
+            "PhysicalStatus" : lambda a: (getattr(a, "physical_status", None)
+                                          if isinstance(a, FunctionalityAgent) else None),
+            "Operational"    : lambda a: (getattr(a, "operational", None)
+                                          if isinstance(a, FunctionalityAgent) else None),
+            "OutageDuration" : lambda a: (getattr(a, "outage_duration", None)
+                                          if isinstance(a, FunctionalityAgent) else None),
+            "PowerDemand"    : lambda a: (a.power_demand
+                                          if isinstance(a, ConsumePower) else None),
+            "WaterDemand"    : lambda a: (a.water_demand
+                                          if isinstance(a, ConsumeWater) else None),
+            "PowerReceived"  : lambda a: (a.available_power
+                                          if isinstance(a, ConsumePower) else None),
+            "WaterReceived"  : lambda a: (a.available_water
+                                          if isinstance(a, ConsumeWater) else None),
+            "ServiceOutage"  : lambda a: (getattr(a, "outage_duration", None)
+                                          if isinstance(a, EnableService) else None),
+            "PowerOutage"    : lambda a: (getattr(a, "power_outage", None)
+                                          if isinstance(a, ConsumePower) else None),
+            "WaterOutage"    : lambda a: (getattr(a, "water_outage", None)
+                                          if isinstance(a, ConsumeWater) else None),
+            # Community and building type — useful for post-run grouping
+            "Community"      : lambda a: getattr(a, "community", None),
+            "Resource"       : lambda a: getattr(a, "resource", None),
+        }
 
     def is_repair_only(self, node_id):
         nd = self.graph.nodes[node_id]
@@ -2930,14 +3402,14 @@ class NetworkModel(Model):
         • builds every agent once, in topological order
         • any node whose Functionality == "TransportRepairVehicle"
           (or whose attr repair_only == True) becomes a **dummy spur**:
-            ▸ it is registered in self.all_agents
-            ▸ it is *not* added to the scheduler, so it never runs
+             it is registered in self.all_agents
+             it is *not* added to the scheduler, so it never runs
         """
 
         try:
-            #   break cycles → strongly-connected components
+            #   break cycles -> strongly-connected components
             sccs = list(nx.strongly_connected_components(self.graph))
-            C    = nx.condensation(self.graph, sccs)          # SCC → DAG
+            C    = nx.condensation(self.graph, sccs)          # SCC -> DAG
             order = list(nx.topological_sort(C))              # safe order
         except nx.NetworkXUnfeasible:
             raise RuntimeError("Graph contains unavoidable cycles")
@@ -2952,7 +3424,7 @@ class NetworkModel(Model):
 
                 func_name = props.get("Functionality", "None")
 
-                # ──  repair-only *spurs* become dummy edges ──────────────
+                #  repair-only *spurs* become dummy edges
                 if (
                     props.get("repair_only", False)
                     or func_name == "TransportRepairVehicle"
@@ -2961,10 +3433,10 @@ class NetworkModel(Model):
                     self.all_agents[node] = dummy      # lookup works
                     continue                           # no scheduler.add()
 
-                # ──  normal assets / roads / buildings  ──────────────────
+                #  normal assets / roads / buildings 
                 agent_cls = globals().get(func_name, FunctionalityAgent)
                 if agent_cls is FunctionalityAgent and func_name != "None":
-                    print(f"⚠︎ Functionality “{func_name}” not found – "
+                    print(f"Functionality “{func_name}” not found – "
                           f"defaulting to FunctionalityAgent")
 
                 agent = agent_cls(self, props)
@@ -2993,7 +3465,7 @@ class NetworkModel(Model):
         #             ag.outage_duration = getattr(ag, "outage_duration", 0) + 1
 
         for ag in self.all_agents.values():
-            if isinstance(ag, PowerDebugMixin): ag._snapshot(tick)
+            if isinstance(ag, InfraDebug): ag._snapshot(tick)
 
         # (optional debug prints & datacollector calls here)
         # print("\n **DEBUGGING VEHICLE TRANSFERS**")
@@ -3003,11 +3475,11 @@ class NetworkModel(Model):
             elif isinstance(agent, ConsumeVehicle):
                 print(f" ConsumeVehicle {agent.custom_id}:, Received={agent.received_vehicles}")
 
-        # ──-- debugging helper ──--
+        #  debugging helper 
         before_dict = dict(self.node_vehicle_queues)          # shallow copy
         before_total = sum(before_dict.values())
 
-        self.schedule.step()                                  # ← runs all agents
+        self.schedule.step()                                  # runs all agents
 
         # 2) IMMEDIATELY after everything has run, clear any leftover water in all TransportWater agents:
         for agent in self.schedule.agents:
@@ -3026,9 +3498,8 @@ class NetworkModel(Model):
         after_total  = self._vehicle_total()
 
         if after_total != self.global_vehicle_count:
-            import difflib, pprint, sys
             print(f"\n Drift in tick {self.schedule.time}: "
-                  f"{before_total} → {after_total}", file=sys.stderr)
+                  f"{before_total} -> {after_total}", file=sys.stderr)
 
             diff = difflib.unified_diff(
                 pprint.pformat(before_dict, width=120).splitlines(),
@@ -3053,7 +3524,7 @@ class NetworkModel(Model):
     def log_traffic_state(self):
         print("\n Traffic Flow Report:")
         for edge, count in self.edge_traffic_count.items():
-            print(f"  {edge[0]} → {edge[1]}: {count} vehicle(s)")
+            print(f"  {edge[0]} -> {edge[1]}: {count} vehicle(s)")
         self.edge_traffic_count.clear()
 
 
@@ -3146,15 +3617,15 @@ class NetworkModel(Model):
         """
         Find the RepairTask agent whose .resource matches `resource`
         and flip its .operational flag.
-          open_task = True   → task becomes red  (operational = False)
-          open_task = False  → task becomes green (operational = True)
+          open_task = True   -> task becomes red  (operational = False)
+          open_task = False  -> task becomes green (operational = True)
         """
         for agent in self.all_agents.values():
             if isinstance(agent, RepairTask) and agent.resource == resource:
                 agent.operational = not open_task
                 break
 
-    # ─── NetworkModel (add / replace) ───────────────────────────────────────
+    # NetworkModel (add / replace)
     def build_repair_subgraph(self, target_id: str) -> nx.DiGraph:
         """
         Return the drivable-for-this-job sub-graph.
@@ -3194,11 +3665,11 @@ class NetworkModel(Model):
         One-shot helper that is called *immediately after* `failed_agent`
         changes its physical_status to 'failed'.
 
-        ▸ For **power**  : set .switch / .line_open = False on every directly
+         For **power**  : set .switch / .line_open = False on every directly
                            downstream line or transformer.
-        ▸ For **vehicle**: set .road_open / .blocked  = False on every directly
+         For **vehicle**: set .road_open / .blocked  = False on every directly
                            downstream road element.
-        ▸ For **water**  : do nothing – water pipes/valves already stop flowing
+         For **water**  : do nothing – water pipes/valves already stop flowing
                            on their own when the upstream path breaks.
 
         Only the *first hop* is touched.  Deeper cascades are left to the
@@ -3214,10 +3685,10 @@ class NetworkModel(Model):
         if res_type == "water":
             return
 
-        # Central lookup: resource → list of flow-control attributes to switch off
+        # Central lookup: resource -> list of flow-control attributes to switch off
         # SHUTDOWN = {
-        #     "power":   ["switch", "line_open"],   # PowerLine, Transformer, Switch …
-        #     "vehicle": ["road_open", "blocked"],  # RoadLink, Intersection …
+        #     "power":   ["switch", "line_open"],   # PowerLine, Transformer, Switch ...
+        #     "vehicle": ["road_open", "blocked"],  # RoadLink, Intersection ...
         #     # add further layers here if you need them later
         # }
         attrs = SHUTDOWN.get(res_type, [])
@@ -3242,61 +3713,58 @@ class NetworkModel(Model):
                 # kept for completeness even though we early-returned for water
                 edge_agent.propagate_valve_close(edge_agent.custom_id)
 
-# # ── CONFIG ─────────────────────────────────────────────────────────
+# # CONFIG
 # ALLOCATION_METHOD = "proportional"     # "proportional" | "greedy" | "priority"
 
 # # Only used when ALLOCATION_METHOD == "priority"
 # PRIORITY_RULE = "weighted"             # "svs" | "criticality" | "weighted"
 # ALPHA, BETA   = 0.6, 0.4               # weights for the weighted rule
 
-def priority_score(agent, rule=None, alpha=None, beta=None):
-    """Return a scalar score used to rank downstream water agents."""
-    rule  = rule  or PRIORITY_RULE_WATER
-    alpha = alpha if alpha is not None else ALPHA_WATER
-    beta  = beta  if beta is not None else BETA_WATER
-
-    svs  = getattr(agent, "SVS", 0.0)
-    crit = getattr(agent, "criticality", 0.0)
-
-    if rule == "svs":          return svs
-    if rule == "criticality":  return crit
-    if rule == "weighted":     return alpha * svs + beta * crit
-    raise ValueError(
-        "PRIORITY_RULE_WATER must be 'svs', 'criticality', or 'weighted'"
-    )
-
-
 def run_single(
-    seed: SEED,
-    scenario_id: SCENARIO,
+    seed: int,
+    scenario_id: str,
     policy: str = REPAIR_POLICY,
     noise: float = NOISE,
     stochastic_demand: bool = STOCHASTIC_DEMAND,
     failure_file: pathlib.Path = pathlib.Path(FAILURE_SCENARIOS),
-    log_dir: pathlib.Path = pathlib.Path(LOG_DIR),
+    results_root: pathlib.Path = pathlib.Path(RESULTS_ROOT),
     max_time: int = MAX_TIME,
     hard_limit: int = HARD_LIMIT,
 ) -> Dict:
-    """Execute one simulation run and return a dict with run‑level metrics.
+    """Execute one simulation run and return a dict with run-level metrics.
 
-    All default values are now sourced from *simulation_params.json* via
-    ``config_loader``. Passing an argument explicitly overrides the global
-    constant for that particular run.
+    All output is written under::
+
+        results_root / scenario_name / logs / ...
+        results_root / scenario_name / runs / ...
+        results_root / scenario_name / <scenario>_summary.csv
+
+    where *scenario_name* is the part of *scenario_id* before the ``__`` suffix.
+    Passing an argument explicitly overrides the global constant for that run.
     """
+    #-
+    # 0. Derive all output paths from results_root + scenario name
+    #-
+    scenario_name = scenario_id.split("__", 1)[0]
+    scenario_dir  = results_root / scenario_name
+    log_dir       = scenario_dir / "logs"
+    runs_dir      = scenario_dir / "runs"
 
-    # ------------------------------------------------------------------
-    # 0. RNG reproducibility ✨
-    # ------------------------------------------------------------------
+    log_dir.mkdir(parents=True, exist_ok=True)
+    runs_dir.mkdir(parents=True, exist_ok=True)
+
+    #-
+    # 1. RNG reproducibility
+    #-
     random.seed(seed)
     np.random.seed(seed)
 
-    log_dir.mkdir(parents=True, exist_ok=True)
     log_file_path = log_dir / f"{scenario_id}.txt"
 
     with open(log_file_path, "w") as log_file, contextlib.redirect_stdout(log_file):
-        # ------------------------------------------------------------------
+        #-
         # 1.  Build & run the model
-        # ------------------------------------------------------------------
+        #-
         model = NetworkModel(
             NETWORK_GRAPHML,
             **apply_to_model_kwargs()
@@ -3310,7 +3778,7 @@ def run_single(
             or model.repair_manager.failed_agents
             or any(crew.state == "repairing" for crew in model.repair_crews)
         ):
-            print(f"\n--- 🕒 Time Step {model.schedule.time} ---")
+            print(f"\n---  Time Step {model.schedule.time} ---")
             event_manager.check_and_trigger_events(model, model.schedule.time)
             model.step()
 
@@ -3335,14 +3803,11 @@ def run_single(
         )
         print(f"\nAverage Outage Time: {avg_outage}")
 
-        # ------------------------------------------------------------------
+        #-
         # 2.  Persist run‑level data
-        # ------------------------------------------------------------------
-        results_dir = pathlib.Path("results/model/")
-        results_dir.mkdir(parents=True, exist_ok=True)
-
-        model_path = results_dir / f"results_{scenario_id}_model.csv"
-        agent_path = results_dir / f"results_{scenario_id}_agents.csv"
+        #-
+        model_path = runs_dir / f"results_{scenario_id}_model.csv"
+        agent_path = runs_dir / f"results_{scenario_id}_agents.csv"
 
         model_df = model.datacollector.get_model_vars_dataframe()
         agent_df = model.datacollector.get_agent_vars_dataframe()
@@ -3350,12 +3815,12 @@ def run_single(
         model_df.to_csv(model_path, index_label="tick")
         agent_df.to_csv(agent_path, index_label="tick")
 
-    # ------------------------------------------------------------------
+    #-
     # 3.  Return aggregate metrics (for after‑the‑fact summarisation)
-    # ------------------------------------------------------------------
+    #-
     last = model_df.tail(1).squeeze()
     return {
-        "scenario": scenario_id.split("__", 1)[0],
+        "scenario": scenario_name,
         #"run": seed,
         "seed": seed,
         "time_to_recovery": model.schedule.time,
@@ -3366,29 +3831,237 @@ def run_single(
         "CrewIdleRatio": last.get("CrewIdleRatio", float("nan")),
     }
 
-if __name__ == "__main__":
-    OUTDIR = pathlib.Path(OUTDIR)               # ensure Path object
-    OUTDIR.mkdir(parents=True, exist_ok=True)
+# =============================================================================
+# CLI ENTRY POINT
+# =============================================================================
 
+def _build_arg_parser():
+    """Build the argument parser for the CLI."""
+    import argparse
+
+    p = argparse.ArgumentParser(
+        prog="habit",
+        description=(
+            "Trace_New_MESA_HFG – multi-infrastructure network simulation.\n"
+            "Runs one or more Monte-Carlo trials and writes per-run CSVs plus a\n"
+            "summary CSV to the configured output directory."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples
+--
+# Use the default config file:
+  python habit.py
+
+# Point to a different config:
+  python habit.py --config path/to/my_params.json
+
+# Override individual values without editing the JSON:
+  python habit.py --set general.N_RUNS=10 --set repair.policy=S2
+
+# Override the scenario name and starting seed:
+  python habit.py --scenario Hurricane_2024 --seed 99
+
+# Run only a dry-run (validate inputs, print what would happen, then exit):
+  python habit.py --dry-run
+
+# Run specific seed range (seeds 10..14 inclusive):
+  python habit.py --seed 10 --n-runs 5
+""",
+    )
+
+    # config path
+    p.add_argument(
+        "--config", "-c",
+        metavar="PATH",
+        required=True,
+        help="Path to the JSON parameter file. Required.",
+    )
+
+    # generic key=value overrides
+    p.add_argument(
+        "--set", "-s",
+        metavar="section.key=value",
+        action="append",
+        dest="set_values",
+        default=[],
+        help=(
+            "Override any config value as 'section.key=value'. "
+            "Can be repeated. Values are auto-cast to int/float/bool/str. "
+            "Example: --set general.N_RUNS=10 --set repair.policy=S2"
+        ),
+    )
+
+    # convenience shortcuts for the most-used overrides
+    p.add_argument(
+        "--scenario",
+        metavar="NAME",
+        default=None,
+        help="Scenario name (overrides general.SCENARIO in the JSON).",
+    )
+    p.add_argument(
+        "--seed",
+        metavar="INT",
+        type=int,
+        default=None,
+        help="Starting random seed (overrides general.seed).",
+    )
+    p.add_argument(
+        "--n-runs",
+        metavar="INT",
+        type=int,
+        default=None,
+        help="Number of Monte-Carlo runs (overrides general.N_RUNS).",
+    )
+    p.add_argument(
+        "--policy",
+        metavar="S1|S2|S3",
+        choices=["S1", "S2", "S3"],
+        default=None,
+        help="Repair-crew dispatching policy (overrides repair.policy).",
+    )
+    p.add_argument(
+        "--network",
+        metavar="PATH",
+        default=None,
+        help="Path to the GraphML network file (overrides paths.network_graphml).",
+    )
+    p.add_argument(
+        "--failures",
+        metavar="PATH",
+        default=None,
+        help="Path to the failure-events JSON (overrides paths.failure_scenarios).",
+    )
+    p.add_argument(
+        "--outdir",
+        metavar="DIR",
+        default=None,
+        help="Root results directory (overrides paths.results_root).",
+    )
+
+    # dry-run
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help=(
+            "Validate all inputs and print what would be run, then exit "
+            "without executing any simulation steps."
+        ),
+    )
+
+    # validation strictness
+    p.add_argument(
+        "--warn-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Demote validation errors to warnings instead of aborting. "
+            "Use with caution — invalid values may produce silent bad results."
+        ),
+    )
+
+    return p
+
+
+def _auto_cast(value_str: str):
+    """Try to cast a CLI string to int, float, bool, or leave as str."""
+    if value_str.lower() in ("true",  "yes", "1"): return True
+    if value_str.lower() in ("false", "no",  "0"): return False
+    try:
+        return int(value_str)
+    except ValueError:
+        pass
+    try:
+        return float(value_str)
+    except ValueError:
+        pass
+    return value_str
+
+
+def _parse_set_values(set_args: list) -> Dict[str, Any]:
+    """Convert ['section.key=value', ...] into {'section.key': value, ...}."""
+    overrides: Dict[str, Any] = {}
+    for item in set_args:
+        if "=" not in item:
+            raise ValueError(
+                f"--set argument '{item}' must be in 'section.key=value' format"
+            )
+        dotted_key, _, raw_value = item.partition("=")
+        overrides[dotted_key.strip()] = _auto_cast(raw_value.strip())
+    return overrides
+
+
+if __name__ == "__main__":
+    parser = _build_arg_parser()
+    args   = parser.parse_args()
+
+    # Build the overrides dict from all CLI sources
+    overrides: Dict[str, Any] = {}
+
+    # 1) generic --set flags
+    overrides.update(_parse_set_values(args.set_values))
+
+    # 2) convenience shortcut flags (these win over --set if both given)
+    if args.scenario  is not None: overrides["general.SCENARIO"]             = args.scenario
+    if args.seed      is not None: overrides["general.seed"]                  = args.seed
+    if args.n_runs    is not None: overrides["general.N_RUNS"]                = args.n_runs
+    if args.policy    is not None: overrides["repair.policy"]                 = args.policy
+    if args.network   is not None: overrides["paths.network_graphml"]         = args.network
+    if args.failures  is not None: overrides["paths.failure_scenarios"]       = args.failures
+    if args.outdir    is not None: overrides["paths.results_root"]             = args.outdir
+
+    # Load and validate config
+    load_config(
+        config_path=args.config,
+        overrides=overrides if overrides else None,
+        strict=not args.warn_only,
+    )
+
+    # Dry-run: print plan and exit
+    if args.dry_run:
+        print("\n=== DRY RUN — no simulation will execute ===")
+        print(f"  Config file      : {args.config}")
+        print(f"  Network file     : {NETWORK_GRAPHML}")
+        print(f"  Failure events   : {FAILURE_SCENARIOS}")
+        print(f"  Scenario         : {SCENARIO}")
+        print(f"  Seeds            : {SEED} ... {SEED + N_RUNS - 1}  ({N_RUNS} run(s))")
+        print(f"  Repair policy    : {REPAIR_POLICY}")
+        print(f"  Max time / limit : {MAX_TIME} / {HARD_LIMIT}")
+        print(f"  Stochastic demand: {STOCHASTIC_DEMAND}  (noise={NOISE})")
+        print(f"  Results root     : {RESULTS_ROOT}")
+        print(f"  Scenario dir     : {RESULTS_ROOT / SCENARIO}")
+        if overrides:
+            print("  Active overrides :")
+            for k, v in overrides.items():
+                print(f"    {k} = {v!r}")
+        print("\n  All inputs validated successfully. Exiting (--dry-run).")
+        sys.exit(0)
+
+    # Run the Monte-Carlo loop
     rows = []
     for r in range(N_RUNS):
         seed        = r + SEED
         scenario_id = f"{SCENARIO}__{r:03d}"
+        print(f"\n>>> Run {r+1}/{N_RUNS}  seed={seed}  scenario={scenario_id}")
 
         row = run_single(
-            seed        = seed,
-            scenario_id = scenario_id,
-            policy      = REPAIR_POLICY,
-            noise       = NOISE,
-            max_time    = MAX_TIME,             # ← JSON-driven now
-            hard_limit  = HARD_LIMIT,
-            log_dir     = LOG_DIR
+            seed              = seed,
+            scenario_id       = scenario_id,
+            policy            = REPAIR_POLICY,
+            noise             = NOISE,
+            stochastic_demand = STOCHASTIC_DEMAND,
+            failure_file      = FAILURE_SCENARIOS,
+            results_root      = RESULTS_ROOT,
+            max_time          = MAX_TIME,
+            hard_limit        = HARD_LIMIT,
         )
         rows.append(row)
 
-    # ---------- aggregate the runs ----------------------------------------
-    df = pd.DataFrame(rows)
-    csv_path = OUTDIR / f"{SCENARIO}_summary.csv"
+    # Aggregate and save
+    df           = pd.DataFrame(rows)
+    scenario_dir = RESULTS_ROOT / SCENARIO
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    csv_path     = scenario_dir / f"{SCENARIO}_summary.csv"
     df.to_csv(csv_path, index=False)
-    print("✓ Monte-Carlo finished →", csv_path)
-
+    print(f"\n Monte-Carlo finished ({N_RUNS} run(s)) -> {csv_path}")

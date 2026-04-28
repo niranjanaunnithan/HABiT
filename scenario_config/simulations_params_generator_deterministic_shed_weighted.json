@@ -3,10 +3,12 @@
     "max_time": 60,
     "hard_limit": 200,
     "seed": 40,
-    "noise": 0.03,
+    "noise": 0.0,
     "stochastic_demand": false,
     "SCENARIO": "Generator_Deterministic_Shed_weighted",
-    "N_RUNS": 100
+    "N_RUNS": 1,
+    "stochastic_supply": false,
+    "generator_noise": 0.0
   },
   "power": {
     "PRIORITY_RULE": "weighted",
@@ -21,19 +23,17 @@
   },
   "vehicles": {
     "global_vehicle_count": 1200
-  },    
+  },
   "repair": {
-    "REPAIR_LAMBDA": 0.10,
+    "REPAIR_LAMBDA": 0.1,
     "policy": "S3",
     "repair_crew_count": 2,
-    "ALPHA_SCORE" : 0.6,
-    "BETA_SCORE":0.4
+    "ALPHA_SCORE": 0.6,
+    "BETA_SCORE": 0.4
   },
   "paths": {
-    "network_graphml": "data/semantic_network_updated.graphml",
-    "failure_scenarios": "data/failure_events/failure_events_nothing.json",   
-    "log_dir": "results/logs/infra_model/",
-    "OUTDIR": "results/infra_model/",
-    "RESULTSDIR": "results/model/"
+    "network_graphml": "data/semantic_network.graphml",
+    "failure_scenarios": "failure_events/gen_capacity_reduction.json",
+    "results_root": "results"
   }
 }

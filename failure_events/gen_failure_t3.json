@@ -1,0 +1,10 @@
+{
+  "failure_events": [
+    {
+      "time_step": 3,
+      "type": "failure",
+      "agents": ["Generator1"],
+      "description": "Complete failure of Generator1 at t=3 — single point of failure scenario"
+    }
+  ]
+}
